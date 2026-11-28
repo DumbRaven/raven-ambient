@@ -139,6 +139,19 @@ app.whenReady().then(() => {
     // 不读 payload：要打开的地址是 check 时缓存在 update 里的那一个。
     update.open();
   });
+  /**
+   * 麦克风权限。macOS 26 的「麦克风」设置页是只读记录，没有「+」，
+   * 条目只能由 app 自己请求后产生。所以页面要开外部音乐时先请主进程问一次。
+   * 结果走 mic:result；非 macOS 直接回 true（那边 getUserMedia 自己会弹框）。
+   */
+  ipcMain.on('mic:ask', async (event) => {
+    let granted = true;
+    if (process.platform === 'darwin') {
+      const { systemPreferences } = require('electron');
+      try { granted = await systemPreferences.askForMediaAccess('microphone'); } catch { granted = false; }
+    }
+    if (!event.sender.isDestroyed()) event.sender.send('mic:result', granted);
+  });
 });
 // 小组件是独立窗口，主窗口关掉后它还在，所以不能靠「窗口全关」来退出。
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

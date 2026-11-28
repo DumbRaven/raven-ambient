@@ -572,3 +572,60 @@ afinfo /tmp/long35.m4a | grep duration   # 确认时长，别想当然
 ```
 
 **别用短句子凑**：一句「这是一段用于测试的语音」只有 7.7 秒，不够测流畅度（5 次切歌半秒就结束了，测不出东西）。念文本前先在心里估一下字数，造完一定要 `afinfo` 确认。
+
+
+---
+
+## 八、系统音频的最终方案：BlackHole 虚拟声卡（2026-11-28）
+
+前面 5.4 记的是「Core Audio tap 能建起来、但只有从已授权的终端启动才拿得到数据」。
+那一版最终没能用在产品里：`kTCCServiceAudioCapture` 在 macOS 27 上**从不落库**，
+`tccutil` 不认识它，`coreaudiod ↔ tccd` 还会死锁。所以换成了虚拟声卡。
+
+### 8.1 两条路都试过，结论是「Mac 上只能用虚拟声卡」
+
+| 路 | 结果 | 为什么不行 |
+|---|---|---|
+| Electron `audio: 'loopback'` | 拿到 `readyState: 'ended'` 的死轨 | `electron.d.ts` 明写 currently only supported on **Windows** |
+| `setDisplayMediaRequestHandler({ useSystemPicker: true })` | `AbortError: Timeout starting video source` | 系统选择器接管后连 video 都起不来 |
+| Core Audio tap（`audiotee` 子进程） | 设备建得起来，PCM 全零 | 授权挂「发起进程」身份，且该服务不落 TCC 库；只能从 GUI 终端跑才有数据 |
+| **BlackHole 2ch + 普通录音输入** | **拿到真实音频，电平 100%，避让触发** | 走标准麦克风权限，系统行为稳定 |
+
+装法：`curl https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg`（约 100 KB）→
+`sudo installer -pkg -target /` → `sudo killall coreaudiod`，之后
+`system_profiler SPAudioDataType` 里会多出 `BlackHole 2ch`。不用重启。
+
+### 8.2 只有 macOS 才会踩的三个坑
+
+1. **「麦克风」设置页是只读记录，没有「+」**。macOS 26 起这一页只有在 app 自己请求过、
+   系统弹过授权框之后才会出现条目——用户没法像「录屏与系统录音」那样手动把 app 拖进去。
+   所以 `LineIn.open()` 在 darwin 分支里**先 `askMicrophone()`**（主进程
+   `systemPreferences.askForMediaAccess('microphone')`），拿到 true 才继续。
+   不先要这一下，`getUserMedia` 报的是 `NotFoundError: Requested device not found`
+   （系统把设备藏了），会被上层当成「这台机器没装声卡」，让用户去重装一个装好的东西。
+2. **`enumerateDevices` 会多报一条 `Default - BlackHole 2ch (Virtual)`，`deviceId` 是字面量 `default`**。
+   Electron 40 拿这个 id 去 `getUserMedia({deviceId:{exact:'default'}})` 会抛
+   `NotFoundError`（实测），于是「看得到设备却打不开」。`findCable()` 必须**先剔掉
+   `id === 'default'` 或 label 以 `Default -` 开头的那条**，选带真 id 的。
+   另外 `getUserMedia` 用指定 id 被拒时要退回默认设备，别让上层以为没装声卡。
+3. **切换输出设备会让已有的流变成 `ended`**。把系统输出切到 BlackHole（或切回去）时，
+   我们抓的那条流会断，`lineLive` 变 false、界面显示「音频来源断开了」。
+   这不是 bug，是设备重配的正常结果——重新关开一次开关即可。
+
+### 8.3 验证过什么
+
+用 CDP 驱动真实的打包 app（`--remote-debugging-port=9222`），系统输出切到 `BlackHole 2ch`，
+用 `afplay` 循环播测试音频，采样设置面板的电表：
+
+```
+第一次(未授权麦克风) maxLevel: 0   文本「音频来源断开了」
+授权后               maxLevel: 100 文本「收到外部音乐 · 环境音没有退让」
+```
+
+（「没有退让」是因为干净 userData 里没有环境音在播，没有东西可压；避让包络本身与
+Windows 共用同一份代码，Windows 侧已有覆盖。）
+
+**没能自动完成的一步**：那个「想要访问麦克风」的系统弹框，CUA 点不动
+（`UserNotificationCenter` 的弹框窗口报 0x0 尺寸），最后是让用户手动点的「允许」。
+换台新机器装这个 app，第一次开外部音乐时用户也会看到这个弹框——这是系统规定，
+不是我们代码能绕的。文案已在 App 里预设（`NSMicrophoneUsageDescription`）。

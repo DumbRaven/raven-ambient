@@ -33,8 +33,10 @@ test('没有声卡不是可重试的失败，不占用「再试一次」那个�
   // 不可重试的原因不该再借 lineInError 说成「先装好 VB-Cable 再打开这个开关」——
   // 开关已经开着了，那句话会让人去做一件已经做完的事。
   // 这个场景没有「再试一次」按钮，所以文案必须自带重连的出路；也不能指向那个按钮。
-  assert.equal(noCableHint, '没接上虚拟声卡（要装 VB-Cable）。只有歌名，环境音不会自动避让；装好之后关掉再打开这个开关。');
-  assert.ok(!noCableHint.includes('再试一次'), '这里不该出现「再试一次」——按钮没装在这个场景');
+  assert.equal(noCableHint('other'), '没接上虚拟声卡（要装 VB-Cable）。只有歌名，环境音不会自动避让；装好之后关掉再打开这个开关。');
+  // mac 上 VB-Cable 不存在，必须指向 BlackHole，否则用户会去找一个装不了的东西。
+  assert.ok(noCableHint('darwin').includes('BlackHole'), 'mac 上应当引导装 BlackHole');
+  assert.ok(!noCableHint().includes('再试一次'), '这里不该出现「再试一次」——按钮没装在这个场景');
 });
 
 test('不认识的错误回落到原始 message', () => {
@@ -62,6 +64,26 @@ test('名字里只有 VB-Audio 也能认出来（A+ 版驱动就是这样）', (
 test('一个都不像时返回 undefined，交给上层报「没找到虚拟声卡」', () => {
   assert.equal(findCable([device('麦克风 (BOYA CastMic G30)'), device('立体声混音')]), undefined);
   assert.equal(findCable([]), undefined);
+});
+
+test('macOS 上认得 BlackHole 2ch', () => {
+  const list = [device('Mac mini扬声器'), device('BlackHole 2ch', 'bh'), device('27GX')];
+  assert.equal(findCable(list)?.id, 'bh');
+  assert.equal(cablePattern.test('BlackHole 2ch'), true);
+  assert.equal(cablePattern.test('blackhole 16ch'), true);
+});
+
+test('优先选真实设备，不选 deviceId 为 default 的那条影子设备', () => {
+  /**
+   * macOS 会额外报一条 `Default - BlackHole 2ch (Virtual)`，它的 deviceId 是字面量
+   * `default`；Electron 40 拿这个 id 去 getUserMedia 会抛 NotFoundError（实测），
+   * 结果就是「明明看得到设备却打不开」，白白退回更差的那条路。
+   * 所以只要存在带真 id 的同名设备，就必须选它。
+   */
+  const list = [device('Default - BlackHole 2ch (Virtual)', 'default'), device('BlackHole 2ch (Virtual)', 'real-bh')];
+  assert.equal(findCable(list)?.id, 'real-bh');
+  // 只剩影子设备时（极少见）也不能返回 undefined，否则看起来像「没装声卡」。
+  assert.equal(findCable([device('Default - BlackHole 2ch (Virtual)', 'default')])?.id, 'default');
 });
 
 test('设备名里的空格与大小写都不影响匹配', () => {

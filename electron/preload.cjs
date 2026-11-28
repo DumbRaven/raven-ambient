@@ -61,6 +61,14 @@ const SEND = new Set([
    */
   'tap:start',
   'tap:stop',
+  /**
+   * 请主进程问一次系统「麦克风」权限（macOS 会弹授权框）。
+   *
+   * macOS 26 的「麦克风」设置页是只读记录，没有「+」，只有 app 自己请求过
+   * 才会出现条目。不先要这一下，getUserMedia 报的是 NotFoundError（设备被系统藏了），
+   * 会被误判成「没装声卡」。结果走 receive 的 mic:result。
+   */
+  'mic:ask',
 ]);
 
 /**
@@ -77,6 +85,8 @@ const SEND = new Set([
 const RECEIVE = new Set([
   /** 媒体库的扫描结果、放行目录、拒收原因。 */
   'media:message',
+  /** 麦克风权限的结果（true / false）。 */
+  'mic:result',
   /** 外部播放器当前在放什么。 */
   'now:snapshot',
   /** 番茄钟读数，推给桌面小窗。 */

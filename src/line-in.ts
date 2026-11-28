@@ -1,5 +1,6 @@
 import { tapPlatform } from './audio-tap-bridge.ts';
 import { openSystemAudio, type TapReason } from './system-audio.ts';
+import { askMicrophone } from './mic-access.ts';
 
 /** 一个可以拿来当「外部音乐」的音频输入设备。 */
 export type InputDevice = { id: string; label: string };
@@ -20,11 +21,16 @@ export const rawAudio: MediaTrackConstraints = {
 
 /**
  * 虚拟声卡的名字特征。
- * 不写死设备 id：每台机器上 VB-Cable 的 id 都不一样，而且重装驱动会变；
- * 但驱动装好后设备名固定是「CABLE Output (VB-Audio Virtual Cable)」，
- * 按名字找比按 id 找稳。装的是 VB-Cable 的 A+ 版也带同样的字样。
+ * 不写死设备 id：每台机器上虚拟声卡的 id 都不一样，而且重装驱动会变；
+ * 但驱动装好后设备名是固定的，按名字找比按 id 找稳。
+ *
+ *   Windows ——「CABLE Output (VB-Audio Virtual Cable)」，A+ 版也带同样字样。
+ *   macOS   ——「BlackHole 2ch」。Mac 上没有 VB-Cable，BlackHole 是事实标准；
+ *              系统音频直抓（Core Audio tap）那条路要「系统音频录制」授权，
+ *              而那条授权在 macOS 27 上不出弹窗也写不进 TCC 库（实测），
+ *              只有从已获授权的终端启动才拿得到数据，所以 Mac 上只能走虚拟声卡。
  */
-export const cablePattern = /cable\s*(output|out)|vb-?audio\s*(virtual\s*)?cable/i;
+export const cablePattern = /cable\s*(output|out)|vb-?audio\s*(virtual\s*)?cable|blackhole/i;
 
 const fallbackName = (index: number) => `音频输入 ${index + 1}`;
 
@@ -46,9 +52,21 @@ export async function listInputs(): Promise<InputDevice[]> {
  * 免得用户装的是 A+ 版或者换了驱动包就找不到。
  */
 export function findCable(devices: InputDevice[]): InputDevice | undefined {
-  const exact = devices.find(device => /cable\s*output/i.test(device.label));
+  /**
+   * 先剔掉「Default - …」那条。
+   *
+   * macOS 的 enumerateDevices 会把当前默认设备再报一条，label 形如
+   * `Default - BlackHole 2ch (Virtual)`，而它的 deviceId 就是字面量 `default`。
+   * Electron 40 在这台机器上拿 `deviceId: { exact: 'default' }` 去 getUserMedia
+   * 会直接抛 `NotFoundError: Requested device not found`（实测），
+   * 于是「能找到设备却打不开」，白白退回更差的那条路。
+   * 真实设备那条（`BlackHole 2ch (Virtual)`）带的是真 id，必须优先选它。
+   */
+  const usable = devices.filter(device => device.id && device.id !== 'default' && !/^default\s*-/i.test(device.label));
+  const pool = usable.length ? usable : devices;
+  const exact = pool.find(device => /cable\s*output|blackhole\s*2ch/i.test(device.label));
   if (exact) return exact;
-  return devices.find(device => cablePattern.test(device.label));
+  return pool.find(device => cablePattern.test(device.label));
 }
 
 /**
@@ -67,10 +85,26 @@ export async function openCable(): Promise<MediaStream> {
     target = await attempt();
   }
   if (!target) throw new DOMException('没有找到虚拟声卡', 'NotFoundError');
-  return navigator.mediaDevices.getUserMedia({
-    audio: { ...rawAudio, deviceId: { exact: target.id } },
-    video: false,
-  });
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: { ...rawAudio, deviceId: { exact: target.id } },
+      video: false,
+    });
+  } catch (error) {
+    /**
+     * 指定 deviceId 被拒（NotFound / Overconstrained）时退一步用默认设备。
+     *
+     * 有的环境 enumerateDevices 报出来的 id 和 getUserMedia 认的对不上
+     * （典型就是 macOS 那条 `default` 字面量 id）。此时宁可退回系统默认输入，
+     * 也好过让上层以为「这台机器根本没装虚拟声卡」而切到更差的路。
+     * 只有这两类错误才退；权限被拒（NotAllowedError）要如实抛出。
+     */
+    const name = (error as { name?: string })?.name;
+    if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+      return navigator.mediaDevices.getUserMedia({ audio: rawAudio, video: false });
+    }
+    throw error;
+  }
 }
 
 /** 一条抓取中的外部音频流，负责开和关，不碰音频图。 */
@@ -103,6 +137,28 @@ export class LineIn {
     this.close();
     this.lastReason = null;
     if (tapPlatform() === 'darwin') {
+      // macOS 上先试虚拟声卡（BlackHole）。系统音频直抓（Core Audio tap）需要
+      // 「系统音频录制」授权，而那条授权在 macOS 27 上既不出弹窗、也写不进 TCC 库，
+      // 只有从已获授权的终端启动才拿得到数据（详见 docs/macOS-实测记录.md）。
+      // 虚拟声卡走普通录音输入权限，系统行为稳定，所以优先它。
+      try {
+        /**
+         * 先请系统问一次麦克风权限。
+         *
+         * macOS 26 的「麦克风」设置页没有「+」，条目只能由 app 自己请求后产生。
+         * 不先要这一下，后面的 getUserMedia 报的是 NotFoundError——系统把设备藏了，
+         * 而那个名字会被上层当成「没装声卡」，让用户去重装一个装好的东西。
+         */
+        if (!(await askMicrophone())) throw new DOMException('系统拒绝了录音权限', 'NotAllowedError');
+        const stream = await openCable();
+        this.stream = stream;
+        this.device = stream.getAudioTracks()[0]?.label ?? 'BlackHole 2ch';
+        return stream;
+      } catch (error) {
+        // 只有「没装虚拟声卡」才退回直抓；权限被拒（NotAllowedError）要如实抛出去，
+        // 让上层显示「系统拒绝了录音权限」并允许重试。
+        if ((error as { name?: string })?.name !== 'NotFoundError') throw error;
+      }
       const result = await openSystemAudio();
       if (!result.ok) {
         this.lastReason = result.reason;
@@ -172,4 +228,14 @@ export function isRetriable(error: unknown): boolean {
  * 不说清楚怎么重连，用户装完声卡就只能对着这句说明发呆。注意措辞是「关掉再
  * 打开这个开关」而不是「按再试一次」——那个按钮在这里不存在。
  */
-export const noCableHint = '没接上虚拟声卡（要装 VB-Cable）。只有歌名，环境音不会自动避让；装好之后关掉再打开这个开关。';
+export function noCableHint(platform?: 'darwin' | 'other'): string {
+  // 不直接调 tapPlatform()：这里只是选一句文案，没必要把 IPC 桥拉进来，
+  // 而且单测在 node 里跑，没有 navigator 时应当返回 Windows 那句。
+  const mac = platform
+    ? platform === 'darwin'
+    : typeof navigator !== 'undefined' &&
+      /mac/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`);
+  return mac
+    ? '没接上虚拟声卡（Mac 上要装 BlackHole 2ch）。只有歌名，环境音不会自动避让；装好之后关掉再打开这个开关。'
+    : '没接上虚拟声卡（要装 VB-Cable）。只有歌名，环境音不会自动避让；装好之后关掉再打开这个开关。';
+}
