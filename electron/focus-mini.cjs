@@ -56,8 +56,29 @@ class FocusMini {
     if (!this.win.isVisible()) {
       this.win.showInactive();
       // 档位与 create() 里保持一致，理由见那里的注释。
-      this.win.setAlwaysOnTop(true, process.platform === 'darwin' ? 'floating' : 'screen-saver');
+      this.applySpace();
     }
+  }
+
+  /**
+   * 让窗口「始终在最前」并且「出现在所有桌面空间，包括别人全屏的时候」。
+   *
+   * **真正决定成败的是建窗口时不要设 `fullscreenable: false`**，见下面
+   * BrowserWindow 选项处的注释：那一位会写入 NSWindowCollectionBehaviorFullScreenNone，
+   * 把 setVisibleOnAllWorkspaces 写进去的 canJoinAllSpaces | fullScreenAuxiliary 覆盖掉。
+   *
+   * 这一层在 create() 里设一次就够（对照：dsh-pet 的小窗也是只设一次就跨全屏）。
+   * 另外两处（reveal / ready-to-show）再调一次是无害的兜底：窗口被销毁重建后
+   * 会走到 create()，但「show 过又 hide 再 show」这类路径上重设一遍更稳妥，
+   * 而且它只写两个原生属性，没有可观测的性能代价。
+   *
+   * 层级不是关键：2026-11-28 三组对照（floating、screen-saver、floating 且去掉
+   * fullscreenable:false）里，前两组都停在 Space [1]，只有第三组进了 [1,33,61]。
+   */
+  applySpace() {
+    if (!this.win || this.win.isDestroyed()) return;
+    this.win.setAlwaysOnTop(true, process.platform === 'darwin' ? 'floating' : 'screen-saver');
+    this.win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   }
 
   hide() {
@@ -68,6 +89,7 @@ class FocusMini {
   create() {
     if (this.win && !this.win.isDestroyed()) {
       this.win.showInactive();
+      this.applySpace();
       return;
     }
     const area = screen.getPrimaryDisplay().workArea;
@@ -82,7 +104,9 @@ class FocusMini {
       resizable: false,
       maximizable: false,
       minimizable: false,
-      fullscreenable: false,
+      // 不要设 fullscreenable:false —— Electron 会写入 NSWindowCollectionBehaviorFullScreenNone，
+      // 与「浮在别人全屏之上」所需的 FullScreenAuxiliary 冲突（实测 2026-11-28：设了它，
+      // 小窗永远留在原 Space，全屏时看不见）。窗口本身不提供进入全屏的入口即可。
       skipTaskbar: true,
       alwaysOnTop: true,
       hasShadow: false,
@@ -97,27 +121,21 @@ class FocusMini {
         preload: path.join(__dirname, 'preload.cjs'),
       },
     });
-    // 'screen-saver' 是最硬的一档，主窗最小化、别的程序全屏都能压住。
-    //
-    // **macOS 上换一档**：'screen-saver' 在 macOS 对应 NSWindowLevel 1000，
-    // 比系统警报、吸附提示都高。一个番茄钟小窗压在所有东西之上（包括系统自己的
-    // 弹窗）是越权的，而且用户没法用 Cmd+Tab 理解它为什么永远在最前面。
-    // 'floating' 是 macOS 上「始终在前、但不骑在系统 UI 头上」的常规档。
-    if (process.platform === 'darwin') {
-      this.win.setAlwaysOnTop(true, 'floating');
-    } else {
-      this.win.setAlwaysOnTop(true, 'screen-saver');
-    }
-    // 「出现在所有桌面空间，包括别人全屏的时候」——这一条两个平台都要，
-    // 也是番茄钟小窗存在的意义（用户常常全屏写东西）。
-    this.win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    // 档位与「跨空间」的理由都写在 applySpace() 里（macOS 用 floating，
+    // 并且每次 show 之后还要再调一次，否则全屏 App 一来就看不见了）。
+    this.applySpace();
     // 和主窗口一致的两道拦截。这两个子窗口加载的也是本地文件、
     // 也没有任何外部链接，但「现在没有入口」和「以后有人加一个」是两回事：
     // 主窗口早就拦了，这里漏着只是当初没想到（三个窗口建在不同文件里）。
     this.win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     this.win.webContents.on('will-navigate', (event) => event.preventDefault());
     this.win.loadFile(path.join(__dirname, 'mini.html'));
-    this.win.once('ready-to-show', () => { if (this.win && !this.win.isDestroyed()) this.win.showInactive(); });
+    this.win.once('ready-to-show', () => {
+      if (!this.win || this.win.isDestroyed()) return;
+      this.win.showInactive();
+      // show 之后再兜一次（理由见 applySpace()）。
+      this.applySpace();
+    });
     this.win.on('closed', () => { this.win = null; });
     this.start();
   }

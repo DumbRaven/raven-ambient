@@ -155,7 +155,7 @@ export default function SettingsModal({ cabinet, busy, background, lineError, no
                   : lineHint
                   ? lineHint
                   : noCable
-                  ? noCableHint
+                  ? noCableHint()
                   : status.lineLive
                   ? '已接上音频来源，等待声音'
                   : '音频来源断开了 · 关掉再打开这个开关可以重连'}

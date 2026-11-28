@@ -629,3 +629,31 @@ Windows 共用同一份代码，Windows 侧已有覆盖。）
 （`UserNotificationCenter` 的弹框窗口报 0x0 尺寸），最后是让用户手动点的「允许」。
 换台新机器装这个 app，第一次开外部音乐时用户也会看到这个弹框——这是系统规定，
 不是我们代码能绕的。文案已在 App 里预设（`NSMicrophoneUsageDescription`）。
+
+---
+
+## 九、番茄钟小窗浮在全屏之上：真凶是 `fullscreenable: false`
+
+Mac 上「小窗始终在最前、别人全屏也看得见」一开始不成立：全屏 App 独占一个 Space
+（type=4），小窗留在原来的普通 Space（type=1），屏幕上根本看不到它。
+`win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })` 明明调了。
+
+三组对照（同一台机器，同一份 Electron 40.10.6，只改窗口参数）：
+
+| 窗口参数 | 层级 | 小窗 Space | onscreen |
+|---|---|---|---|
+| 带 `fullscreenable: false` | floating | `[1]` | 缺 key（不在屏） |
+| 带 `fullscreenable: false` | screen-saver | `[1]` | 缺 key |
+| **去掉 `fullscreenable: false`** | floating | **`[1, 33, 61]`** | **true** |
+
+结论：**层级不是关键，`NSWindowCollectionBehavior` 的位才是。**
+`fullscreenable: false` 会让 Electron 写入 `NSWindowCollectionBehaviorFullScreenNone`，
+它把 `setVisibleOnAllWorkspaces` 想要的 `canJoinAllSpaces | fullScreenAuxiliary` 覆盖掉。
+去掉这一位之后，同样一行 API 立刻生效。
+
+对照物：DSH 自己的桌宠（`dsh-pet/runtime/electron-helper`）在同一台机器上能跨全屏，
+它的窗口选项里**没有** `fullscreenable`，层级用的也是 `floating`。
+
+顺带记两条：系统通知（layer=8）压在小窗（layer=3）之上，所以整屏截图里可能被通知挡住，
+验证要看 `Space` 列表和 `onscreen` 这两个读数，不要只看截图；
+小窗内容可用按窗口号单独截图（`cua · screenshot` 传 windowId）确认它确实在渲染。
