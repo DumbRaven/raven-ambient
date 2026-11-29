@@ -82,6 +82,50 @@ jobs:
           if ($problems.Count) { $problems | ForEach-Object { Write-Error $_ }; exit 1 }
           Write-Output '构建产物齐全'
 
+  build-mac:
+    name: macOS 构建
+    # Windows 上的 check 只能证明「这份代码在 Windows 上没问题」。mac 特有的坑
+    # （大小写敏感的文件系统、ditto 打包、asar 之外要留可执行文件）只有真在 macOS
+    # 上打一次才会暴露，所以单独开一个 job。
+    #
+    # 用 macos-latest（当前是 arm64 的 runner），和用户那台 M6 同架构；
+    # 产物 zip 上传成 artifact，需要时可以直接下载来试。
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      # 这里**不能**用 ELECTRON_SKIP_BINARY_DOWNLOAD：package-mac.cjs 直接用
+      # node_modules/electron/dist 当 electronDist，没有二进制就打不出 .app。
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 构建渲染层
+        run: npm run build
+
+      - name: 打 .app 和 zip
+        env:
+          MAC_ZIP: '1'
+        run: npm run package:mac
+
+      - name: 检查产物
+        run: |
+          set -e
+          test -d 'release/mac-arm64/Raven Ambient.app'
+          ls -l release/*-mac-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raven-ambient-mac-arm64
+          path: release/*-mac-arm64.zip
+          if-no-files-found: error
+          retention-days: 14
+
   badge:
     name: 更新测试徽章
     # 只在自己仓库的 main 上更新；PR 和 fork 一律跳过

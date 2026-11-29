@@ -657,3 +657,49 @@ Mac 上「小窗始终在最前、别人全屏也看得见」一开始不成立�
 顺带记两条：系统通知（layer=8）压在小窗（layer=3）之上，所以整屏截图里可能被通知挡住，
 验证要看 `Space` 列表和 `onscreen` 这两个读数，不要只看截图；
 小窗内容可用按窗口号单独截图（`cua · screenshot` 传 windowId）确认它确实在渲染。
+
+## 十、2026-11-29：解码、打包、以及三项「未验」的真身
+
+### 这台机器上居然没有 node、也没有 brew
+
+今天从 Windows 走 SSH 过来，`zsh` 里 `npm: command not found`。逐层查下来：
+
+- `PATH=/usr/bin:/bin:/usr/sbin:/sbin`（非交互 SSH 的默认值，不带任何用户级路径）；
+- `/opt/homebrew`、`/usr/local/bin` 都不存在，`mdfind -name node` 一个可执行都没命中；
+- 但 `~/.local/bin` 里躺着 `media-control` 和 `audiotee`——**这两个当年就是手工放进用户目录的**，正好印证了「这台机器没 brew」这个前提。
+
+处理：从 npmmirror 下 `node-v22.14.0-darwin-arm64.tar.gz` 解到 `~/node`（47 MB，走国内镜像秒下），之后所有命令前面加 `export PATH="$HOME/node/bin:$PATH"`。**没有装 brew，也没有装到系统目录**，代价是这个 node 只有当前用户能用、且不会随系统更新升级。
+
+踩到的第一件事：`npm run` 的脚本 shebang 是 `env node`，所以**只把 `~/node/bin/node` 拿来用不够**，必须让 `npm` 自己的子进程也能找到 `node` —— 也就是必须改 `PATH`，不能只写绝对路径调 `npm`。
+
+### 媒体解码：6000×4000 大图 + 手机竖拍视频
+
+用 CDP 连打包后的 `.app`（启动加 `--remote-debugging-port=9222`），把两条测试文件写进 `media-grants.json`、再把它们塞进 localStorage 的 cabinet 里（`mediaDirs` 留空，模拟「单独导入的条目」）：
+
+| 项目 | 文件 | 结果 |
+|---|---|---|
+| 图片 | 6000×4000 JPEG（582 KB） | `naturalWidth/naturalHeight = 6000/4000` ✅ |
+| 视频 | 576×1280 H.264（9 MB，111.1 秒） | 元数据读到了，`play()` 后 700ms 播放到 0.66s ✅ |
+
+竖拍视频是刻意的：`TemplateStage` 里那条「按 aspect 决定铺满还是留白」的分支，横屏素材根本走不到。
+
+### 三项「未验」的真相：它们根本没实现
+
+原来挂在「未验」清单上的三项，今天逐个查了代码，结论是**不是 mac 特有的缺口，而是两个平台都没有**：
+
+- **拖拽文件导入**：`src/` 里 `onDrop` / `dragover` 零命中。导入只有「选择文件 / 选择文件夹」两条对话框路径。
+- **长时间播放防睡眠**：`electron/*.cjs` 里 `powerSaveBlocker` 零命中。
+- **专注到点的系统通知**：没有 `Notification` 调用。结束提示是 `src/FocusRoom.tsx:210` 的 `ringChime()`——一声铃声，靠主窗口的 WebAudio 放；窗口最小化时听得到，窗口关掉就什么都没有。
+
+顺带测了渲染层的 `Notification.permission`，是 **`denied`**。所以将来真要加到点通知，**不能在渲染层 `new Notification()`**（会被静默吞掉），得在主进程用 Electron 的 `Notification` 模块，并接受 macOS 第一次会弹一次授权框。
+
+### zip 打包
+
+`MAC_ZIP=1 npm run package:mac` 在这台机器上跑通：
+
+```
+release/mac-arm64/Raven Ambient.app
+release/Raven-Ambient-0.5.0-mac-arm64.zip   101,010,449 B
+```
+
+打包日志里那两行值得记下来，免得以后误判成异常：`skipped macOS code signing reason=identity explicitly is set to null`（ad-hoc 签名的正常输出）、`no node modules returned while searching directories`（我们不用 npmRebuild，依赖全在 dist/electron 里，这行是 electron-builder 在空目录里找依赖，属正常噪音）。

@@ -97,6 +97,28 @@ if (result.status === 0) {
     process.exitCode = 1;
   } else {
     console.log('已生成', app);
+    // `MAC_ZIP=1` 时顺手打一个 zip，给「发给别人」用。
+    //
+    // 不交给 electron-builder 的 zip target，是因为它的 zip 目标是给自动更新用的
+    // （会额外写 latest-mac.yml、并且对 asar 之外的文件有自己的一套规则）；
+    // 这里要的就是「把 .app 原样装进一个压缩包」，`ditto` 是 macOS 自带、能保留
+    // 资源分支和符号链接的正确做法（`zip -r` 会丢掉扩展属性，解出来的 .app
+    // 可能直接跑不起来）。
+    if (process.env.MAC_ZIP === '1') {
+      const version = pkg.version;
+      const zipPath = path.join(root, 'release', `Raven-Ambient-${version}-mac-${ARCH}.zip`);
+      fs.rmSync(zipPath, { force: true });
+      const zip = spawnSync('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', app, zipPath], {
+        stdio: 'inherit',
+      });
+      if (zip.error) throw zip.error;
+      if (zip.status !== 0) {
+        console.error('ditto 打 zip 失败');
+        process.exitCode = zip.status ?? 1;
+      } else {
+        console.log('已生成', zipPath);
+      }
+    }
   }
 }
 
