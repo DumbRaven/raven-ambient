@@ -703,3 +703,37 @@ release/Raven-Ambient-0.5.0-mac-arm64.zip   101,010,449 B
 ```
 
 打包日志里那两行值得记下来，免得以后误判成异常：`skipped macOS code signing reason=identity explicitly is set to null`（ad-hoc 签名的正常输出）、`no node modules returned while searching directories`（我们不用 npmRebuild，依赖全在 dist/electron 里，这行是 electron-builder 在空目录里找依赖，属正常噪音）。
+
+## 十一、2026-11-29：防睡眠到底能不能验证，以及怎么验证
+
+`power:hold` 的实现见 `docs/开发文档.md` 5.10。这一节只记**怎么在真机上确认它真的生效**，因为这件事很容易「看起来成功了」。
+
+### 断言长什么样（别记错名字）
+
+`pmset -g assertions` 里，我们的 blocker 显示为：
+
+```
+pid 28549(Raven Ambient): [0x0001108b00019e96] 00:00:03 NoIdleSleepAssertion named: "Electron"
+```
+
+要点：
+
+- 类型是 **`NoIdleSleepAssertion`**，**不是** `PreventUserIdleSystemSleep`。`prevent-app-suspension` 在 macOS 上落到前者；`PreventUserIdleSystemSleep` 对应的是 `prevent-display-sleep`（那条会连带禁止息屏，我们故意没用）。
+- 名字是 `"Electron"`，这是 Electron 框架写死的，我们不控制。所以**不能靠名字里的「Raven Ambient」判断**，要先 `pgrep -f "Raven Ambient.app/Contents/MacOS"` 拿 pid，再按 `pid <PID>(Raven` 过滤。
+
+### 台上还有一条别人的断言
+
+即使什么都不做，通常也能看到一条 `NoIdleSleepAssertion named: "Playing audio"`（Chromium 在音频设备打开时自己持有）。**它是干扰项**：数「一共几条」会得到 1 而不是 0，容易误判成「我们已经生效了」。判据必须是「有没有 name 为 `Electron` 的那条」。
+
+### 可复现的对照（2026-11-29 实测）
+
+同一次运行里连续发四拍，每拍等 2 秒再读：
+
+| 动作 | `Electron` 那条 | 总条数 |
+| --- | --- | --- |
+| 不动 | 无 | 1（只有 Playing audio） |
+| 发 `power:hold true` | **出现** | 2 |
+| 发 `power:hold false` | **消失** | 1 |
+| 再发 `true` | **又出现** | 2 |
+
+两个方向的增减都成立，且可以反复重复——这比「播放时断言在」强得多，因为它排除了「音频本身让 Chromium 顺带持有」这种解释。
