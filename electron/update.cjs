@@ -96,13 +96,17 @@ function getJson(url) {
 }
 
 /** 从 Release 的 assets 里挑出分发包。没有就返回 null。 */
-function pickAsset(release) {
+function pickAsset(release, platform = process.platform) {
   const assets = Array.isArray(release?.assets) ? release.assets : [];
-  // 分发包命名是 `Raven-Ambient-v0.4.0-win-x64.zip`。按后缀挑而不是写死文件名，
-  // 这样改版本号时这里不用跟着动。
-  const zip = assets.find((asset) => typeof asset?.name === 'string' && asset.name.endsWith('-win-x64.zip'));
+  // 分发包命名是 `Raven-Ambient-v0.4.0-win-x64.zip` / `-mac-arm64.zip`。
+  // 按平台后缀挑而不是写死文件名，这样改版本号时这里不用跟着动。
+  //
+  // Windows 与 macOS 的包放在同一个 Release 里，所以必须按平台挑：拿 Windows 的
+  // zip 到 Mac 上是打不开的，用户只会看到「下载了但用不了」。
+  const suffix = platform === 'darwin' ? '-mac-arm64.zip' : '-win-x64.zip';
+  const zip = assets.find((asset) => typeof asset?.name === 'string' && asset.name.endsWith(suffix));
   if (!zip) return null;
-  // 优先用 package.json 里给的那个直链；没有就按 tag 拼一个。
+  // 优先用 GitHub 给的直链；没有就按 tag 拼一个。
   const url = typeof zip.browser_download_url === 'string' && zip.browser_download_url
     ? zip.browser_download_url
     : `https://github.com/${REPO}/releases/download/${release.tag_name}/${zip.name}`;
@@ -182,4 +186,4 @@ function attachUpdate(getWindow) {
   };
 }
 
-module.exports = { attachUpdate, checkForUpdate, viaMirror, MIRROR, REPO, TIMEOUT_MS };
+module.exports = { attachUpdate, checkForUpdate, pickAsset, viaMirror, MIRROR, REPO, TIMEOUT_MS };

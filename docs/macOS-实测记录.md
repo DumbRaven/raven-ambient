@@ -781,3 +781,28 @@ Raven Ambient 的「正在听」页对应显示：
 ### 歌手名为什么不显示
 
 `ListeningRoom` 这一页按设计只渲染「播放器名 + 歌名」；歌手/专辑出现在**舞台信息条**（`src/stage-text.ts` 的 `nowLine` / `nowDetail`：`歌名 · 歌手 · 播放器` 和专辑行）。Windows 上也是这样，不是 Mac 特有的缺口——所以这一条不需要改。
+
+## 十三、2026-11-29：Mac 上的「检查更新」、以及一次按比例因子复测
+
+### 检查更新原来在 Mac 上是残的
+
+`electron/update.cjs` 的 `pickAsset` 里写死的是 `-win-x64.zip`：在 Mac 上永远挑不到资产，`checkForUpdate` 退回 `{ status: 'unknown', reason: 'no-asset' }`——用户看到的是「没能查到」，而实际上新版可能就在那儿。
+
+改法是按平台后缀挑：`process.platform === 'darwin'` 取 `-mac-arm64.zip`，否则取 `-win-x64.zip`。**挑不到就返回 null，不许「随便拿一个 zip 凑数」**——那会让 Mac 用户下到一个打不开的 Windows 包，比说「查不到」更糟。`tests/update-asset.test.ts` 五条断言钉这一点，其中一条就是「Release 里只有 Windows 包时，macOS 必须返回 null」。
+
+发布侧：`.github/workflows/release.yml` 加了 `macos` job，`needs: windows`（等 Windows 那边用 softprops 把 Release 建好、正文写好），之后只做 `gh release upload <tag> release/Raven-Ambient-*-mac-arm64.zip --clobber`。**不要用第二个 softprops**：它复用已有 Release 时会按 `body_path` 覆盖正文，而 mac job 里没有 `RELEASE-NOTES.md`，跑一次就把说明写空了。
+
+### 按比例因子 1 复测（模拟非 Retina 屏）
+
+Mac mini 接的显示器是 Retina（逻辑 2560×1440、物理 5120×2880）。用 `--force-device-scale-factor=1` 强制 DPR=1 重启应用，再取画面：
+
+- 布局与 DPR=2 时**完全一致**：`Cabinet` 标题、页签胶囊、唱片卡、右栏信息的位置与换行都没变；
+- 字号、行高、圆角、间距全部正常，没有被裁掉或挤爆；
+- 唯一变化是 1px 细线在 DPR=1 下更实（本该如此，不是缺陷）。
+
+结论：`--wscale` / `cqw` 这套按宽度缩放的写法在非 Retina 上成立。
+
+### 还没验的（需要实物，不是代码问题）
+
+- **多显示器**：这台 Mac 只接了一块屏。`electron/main.cjs` 用 `screen.getPrimaryDisplay().workAreaSize` 限 680×980，理论上换屏/接第二块只是取到的 workArea 不同；但要真验证得接一块副屏，或者用户自己拖到另一块屏上看。
+- **Intel Mac**：手上是 Apple Silicon（arm64），`-mac-arm64.zip` 只覆盖这一种。Intel 要另打 `-mac-x64.zip`，`pickAsset` 的 `darwin` 分支也得按 `process.arch` 再分一次——等真有 Intel 机器再说，先不写没验过的分支。

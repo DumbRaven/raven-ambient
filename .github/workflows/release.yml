@@ -116,9 +116,13 @@ jobs:
           $parts += ''
           $parts += '下载 `Raven-Ambient-*-win-x64.zip`，解压后双击里面的 `Raven Ambient.exe`。免安装。'
           $parts += ''
+          $parts += 'Mac 上下载 `Raven-Ambient-*-mac-arm64.zip`，解压后把 `Raven Ambient.app` 拖进「应用程序」。这个包没有签名（ad-hoc），第一次打开要在图标上右键 →「打开」，之后双击就能开。'
+          $parts += ''
           $parts += '## 必要组件'
           $parts += ''
           $parts += '外部音乐模式（可选）需要 [VB-Audio Virtual Cable](https://vb-audio.com/Cable/)。装上之后在设置里打开「外部音乐」开关就行。不装不影响其他功能。'
+          $parts += ''
+          $parts += 'Mac 上同一个功能用 [BlackHole 2ch](https://existential.audio/blackhole/)，装完同样在设置里打开「外部音乐」。'
           Set-Content -Path RELEASE-NOTES.md -Value $parts -Encoding utf8
           # 正文是交给 action 读文件用的，出错时从日志里翻不到内容就很难查，先打一遍
           Get-Content RELEASE-NOTES.md -Encoding utf8 | ForEach-Object { Write-Host $_ }
@@ -133,3 +137,60 @@ jobs:
           tag_name: ${{ env.TAG }}
           files: ${{ env.ARCHIVE }}
           body_path: RELEASE-NOTES.md
+
+  # macOS 包和 Windows 包放进**同一个 Release**：用户在 Mac 上点「检查更新」时，
+  # electron/update.cjs 的 pickAsset 会按平台后缀挑（`-mac-arm64.zip`），
+  # 挑不到就报「查不到」而不是给一个打不开的 Windows 包。
+  #
+  # 放在 windows 之后（needs: windows）是为了避免两个 job 抢着创建同一个 Release：
+  # windows 那步用 softprops 建好 release 之后，这里只往上追加附件。
+  # 所以这个 job 里不需要再写正文——正文由 windows job 从 CHANGELOG 生成。
+  macos:
+    name: 构建 macOS 包
+    needs: windows
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      # 这里同样不能设 ELECTRON_SKIP_BINARY_DOWNLOAD：scripts/package-mac.cjs 的
+      # electronDist 指向 node_modules/electron/dist，必须让 npm ci 装下二进制
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: 构建渲染层
+        run: npm run build
+
+      # build-nowplaying.cjs 在非 Windows 上直接退出（那支辅助程序读的是 Windows SMTC）
+      - name: 打包
+        env:
+          MAC_ZIP: '1'
+        run: npm run package:mac
+
+      - name: 打包产物自检
+        shell: bash
+        run: |
+          app="release/mac-arm64/Raven Ambient.app"
+          zip=$(ls release/Raven-Ambient-*-mac-arm64.zip 2>/dev/null | head -1)
+          test -d "$app" || { echo "缺少 $app"; exit 1; }
+          test -n "$zip" || { echo "缺少 mac zip（MAC_ZIP 没生效？）"; exit 1; }
+          test -f "$app/Contents/Resources/app.asar" || { echo "asar 没打进去"; exit 1; }
+          echo "app: $app"
+          echo "zip: $zip  $(stat -f%z "$zip") 字节"
+
+      # 用 gh 往上追加附件而不是再跑一次 softprops：
+      # softprops 复用已有 release 时会把正文按 body_path 覆盖，
+      # 这个 job 里没有 RELEASE-NOTES.md，跑了会把正文写空。
+      - name: 把 mac 包追加到同一个 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag='${{ inputs.tag }}'
+          if [ -z "$tag" ]; then tag='${{ github.ref_name }}'; fi
+          gh release upload "$tag" release/Raven-Ambient-*-mac-arm64.zip --clobber
+          gh release view "$tag" --json assets --jq '.assets[].name'
