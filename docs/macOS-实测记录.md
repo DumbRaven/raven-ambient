@@ -806,3 +806,41 @@ Mac mini 接的显示器是 Retina（逻辑 2560×1440、物理 5120×2880）。
 
 - **多显示器**：这台 Mac 只接了一块屏。`electron/main.cjs` 用 `screen.getPrimaryDisplay().workAreaSize` 限 680×980，理论上换屏/接第二块只是取到的 workArea 不同；但要真验证得接一块副屏，或者用户自己拖到另一块屏上看。
 - **Intel Mac**：手上是 Apple Silicon（arm64），`-mac-arm64.zip` 只覆盖这一种。Intel 要另打 `-mac-x64.zip`，`pickAsset` 的 `darwin` 分支也得按 `process.arch` 再分一次——等真有 Intel 机器再说，先不写没验过的分支。
+
+## 十四、2026-11-29：可交互的实时画面，以及「谁的权限」
+
+### 实时画面（`.qa/live2/`）
+
+原来看 Mac 上跑成什么样只能靠 2–3 秒一帧的截图（`screencapture` + SSH 拉回来）。现在换成了 **CDP screencast**：
+
+```
+Mac:   Raven Ambient --remote-debugging-port=9222   （只监听 127.0.0.1）
+隧道:  Windows 127.0.0.1:19222 → Mac 127.0.0.1:9222   （mac_tunnel.ps1）
+服务:  node .qa/live2/server.cjs                       （127.0.0.1:8900）
+```
+
+页面在 <http://127.0.0.1:8900/>：帧走 SSE（`Page.screencastFrame`，约 12–18fps，jpeg），鼠标点/移与键盘走 `Input.dispatchMouseEvent` / `dispatchKeyEvent`，**所以是能点的**，不是只读画面。中文输入靠底部那个输入框（`Input.insertText`），键盘事件送不进 IME。
+
+两个坑：
+
+- **隧道进程会残留**：`mac_tunnel.ps1` 被杀之后端口仍被旧进程占着，再启动报 `Only one usage of each socket address`。要先 `netstat -ano | grep 19222` 找 PID、`Stop-Process -Id <pid> -Force`，再重建。
+- **CDP 的 ws 地址里带的是 Mac 自己的端口**（`ws://127.0.0.1:9222/...`），经隧道用时必须把 host:port 换成 `127.0.0.1:19222`，否则连的是 Windows 本机的 9222。
+
+### 「系统拒绝了录音权限」真正的原因：SSH 启动
+
+在 SSH 里 `nohup <app>/Contents/MacOS/Raven Ambient &` 启动的实例，设置面板会一直显示「外部音乐没有接通 / 系统拒绝了录音权限」，而系统设置的「麦克风」里那条开关其实是**开着**的。
+
+原因是 TCC 的归因：**权限记在「责任进程」上**。SSH 启动时责任进程是 `sshd-keygen-wrapper`，不是 app 自己，所以 app 拿不到麦克风，`askForMediaAccess` 直接返回 false（连弹窗都不出，因为不是它自己请求的）。
+
+改成 LaunchServices 启动就对了：
+
+```bash
+open -a "$HOME/Vibe-bold/release/mac-arm64/Raven Ambient.app" --args --remote-debugging-port=9222
+```
+
+同一条命令下设置面板立刻变成「已接上音频来源，等待声音」。**结论：凡是涉及麦克风/屏幕录制的验证，必须用 `open -a` 启动，不能用 SSH 直启**——否则测出来的是假失败，而且会让人误以为是签名或 TCC 数据库的问题。
+
+### 顺带确认
+
+- 用户正常双击打开时，第一次会由系统弹「Raven Ambient 想要访问麦克风」，允许一次即可；重打包（ad-hoc 重签）之后可能需要重新允许一次——这是没有 Developer ID 的代价，已写进已知限制。
+- 同一份代码同步到 Mac（`git bundle`）后 `pickAsset` 在真机上返回 `-mac-arm64.zip`，与 `tests/update-asset.test.ts` 一致。
