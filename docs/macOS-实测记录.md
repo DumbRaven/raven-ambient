@@ -737,3 +737,47 @@ pid 28549(Raven Ambient): [0x0001108b00019e96] 00:00:03 NoIdleSleepAssertion nam
 | 再发 `true` | **又出现** | 2 |
 
 两个方向的增减都成立，且可以反复重复——这比「播放时断言在」强得多，因为它排除了「音频本身让 Chromium 顺带持有」这种解释。
+
+## 十二、2026-11-29：网易云音乐验证，以及「怎么在一台没有 AX 树的 App 上点鼠标」
+
+### 为什么要单开一节
+
+这一节的核心不是网易云本身，而是**远程操作 Mac GUI 的正确姿势**。踩过的坑很具体：
+
+`osascript -e 'tell application "System Events" to click at {x, y}'` 只对**暴露了 AX 树**的元素有效（Dock、系统设置的行、菜单栏）。它会先在该坐标上做 AX 命中，命中就发 `AXPress`——这条路可行；**坐标上没有 AX 元素时它会报错**（实测两种错误码：`-25200`「没有元素」、`-25211`「不允许辅助访问」——后者的措辞会把人误导成权限问题，其实常常只是那一点上没有 AX 元素）。
+
+网易云音乐（`com.netease.163music`）的窗口内容是自绘的：`count of buttons of window 1` = 0、`groups` = 0，整棵树只有窗口本身。所以 `click at` 对它永远失败，而 `keystroke`（键盘）一直可用——这就是「输得进字、点不了鼠标」的由来。
+
+### 解法：用 CGEvent 直接发鼠标事件，绕开 AX
+
+`~/bin/macclick`（源码 `~/mc.c`，`clang -O2 -framework ApplicationServices -o ~/bin/macclick ~/mc.c`）：
+依次 post `kCGEventMouseMoved` → `kCGEventLeftMouseDown` → `kCGEventLeftMouseUp` 到 `kCGHIDEventTap`，参数是**屏幕坐标点**，第三个参数可给点击次数。它不查 AX，所以对任何 App 都有效。
+
+前提只有一个：给 SSH 那条链开「设备控制和数据访问」（系统设置 → 隐私与安全性，把 `sshd-keygen-wrapper` 打开）。实测打开后：`keystroke` 可用、`macclick` 可用、`click at` 仍只对 AX 元素可用。
+
+**坐标换算**：`screencapture -x` 出来的是 5120×2880 像素、显示器逻辑分辨率 2560×1440，所以 `点 = 截图像素 / 2`；把截图缩到 1600 宽看时，`点 = 图上坐标 × 1.6`。
+
+### 网易云音乐 3.1.14（arm64）安装要点
+
+- 官方直链在 homebrew cask `neteasemusic.rb` 里：`https://d1.music.126.net/dmusic/NeteaseCloudMusic_Music_official_<ver>_arm64.dmg`；官方 API `https://music.163.com/api/mac/package/download/latest?arch=arm64&productName=music` 直接返回 `downloadUrl`。
+- **直链必须带 `-A <Chrome UA> -e "https://music.163.com/"`**，否则 403（不带 Referer 一律拒绝）。
+- 挂载点解析别自己拼 `awk`：卷名是 `网易云音乐`（末尾会被 `printf "%s "` 多加一个空格）。用 `mount | grep "^$DEV" | sed -n 's/.* on \(.*\) (.*/\1/p'`。
+
+### 验证结果（Raven Ambient 0.5.0，Mac）
+
+播放器 `media-control get` 报：
+
+```json
+{"title":"吃相freestyle","artist":"QING TIAN/MobBarZ","album":"吃相freestyle",
+ "playing":true,"bundleIdentifier":"com.netease.163music","duration":180.4}
+```
+
+Raven Ambient 的「正在听」页对应显示：
+
+- 副标题是 **`网易云音乐`** —— 说明 `bundleIds` 那道桥（`com.netease.163music` → `cloudmusic` → `appNames`）在真机上成立；
+- 主标题 **`吃相freestyle`**；
+- **唱盘标签上是网易云给的专辑封面**（`artworkData` + `artworkMimeType` 拼成的 data URL，`parseNowPlaying` 只收 `data:image/` 开头的那条规则没有误伤它）。
+
+### 歌手名为什么不显示
+
+`ListeningRoom` 这一页按设计只渲染「播放器名 + 歌名」；歌手/专辑出现在**舞台信息条**（`src/stage-text.ts` 的 `nowLine` / `nowDetail`：`歌名 · 歌手 · 播放器` 和专辑行）。Windows 上也是这样，不是 Mac 特有的缺口——所以这一条不需要改。
