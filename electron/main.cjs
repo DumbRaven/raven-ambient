@@ -1,4 +1,4 @@
-const { app, BrowserWindow, screen, session, ipcMain } = require('electron');
+const { app, BrowserWindow, screen, session, ipcMain, powerSaveBlocker } = require('electron');
 const path = require('node:path');
 const { attachNowPlaying } = require('./now-playing.cjs');
 const { attachFocusMini } = require('./focus-mini.cjs');
@@ -151,6 +151,33 @@ app.whenReady().then(() => {
       try { granted = await systemPreferences.askForMediaAccess('microphone'); } catch { granted = false; }
     }
     if (!event.sender.isDestroyed()) event.sender.send('mic:result', granted);
+  });
+
+  /**
+   * 「有声音在放，别让系统睡着」。
+   *
+   * 为什么这件事只能由主进程做：`powerSaveBlocker` 是 Electron 的进程级声明，
+   * 页面里放音频本身并不保险（Windows 上装了声卡驱动的机器仍可能进睡眠，
+   * Mac 上合盖直接中断）。所以页面只说「现在在响 / 现在不响了」，由这里记账。
+   *
+   * 用 `prevent-app-suspension` 而不是 `prevent-display-sleep`：后者会让显示器
+   * 永远亮着，那是另一种打扰；我们只要系统别挂起，屏幕照用户的设置关。
+   *
+   * 只保留一个 id：页面可能连发多次 true（切歌时 status 抖动），重复 start
+   * 会泄漏 blocker，而且 Electron 里没有「按 id 查重」的接口，只能自己记。
+   */
+  let sleepBlocker = null;
+  ipcMain.on('power:hold', (_event, on) => {
+    const want = on === true;
+    if (want && sleepBlocker === null) {
+      sleepBlocker = powerSaveBlocker.start('prevent-app-suspension');
+    } else if (!want && sleepBlocker !== null) {
+      powerSaveBlocker.stop(sleepBlocker);
+      sleepBlocker = null;
+    }
+  });
+  app.on('will-quit', () => {
+    if (sleepBlocker !== null) { try { powerSaveBlocker.stop(sleepBlocker); } catch { /* 已经退了 */ } sleepBlocker = null; }
   });
 });
 // 小组件是独立窗口，主窗口关掉后它还在，所以不能靠「窗口全关」来退出。

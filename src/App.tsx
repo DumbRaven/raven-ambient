@@ -17,6 +17,7 @@ import ViewTabs from './ViewTabs';
 import { type TurntableDisc } from './RecordPlayer';
 import PlayCard from './PlayCard';
 import { dismissSplash } from './splash';
+import { holdAwake } from './power-hold';
 import RollNumber from './roll-number';
 import { LineIn, isRetriable, lineInError } from './line-in';
 import { systemAudioHint } from './system-audio';
@@ -329,6 +330,20 @@ export default function App() {
 
   // 圆碟和播放卡共用的「现在在放什么」。外部音乐优先，其次本地音乐，最后退回环境音。
   const playingNow = cabinet.lineMode ? nowPlaying.playing : status.running;
+
+  /**
+   * 有声音在响就别让系统睡。
+   *
+   * 只看 `status.running`（引擎级：任意一路在响就算），不看 `playingNow`：
+   * 外部音乐那条路是**别的 App 在放**，我们不该替它按住系统睡眠。
+   *
+   * 卸载时补一次 false：否则用户放着音乐直接关窗口，blocker 会留到进程退出，
+   * 表现是「关了软件，系统还是不肯睡」，很难联想到这儿。
+   */
+  useEffect(() => {
+    holdAwake(status.running);
+  }, [status.running]);
+  useEffect(() => () => holdAwake(false), []);
   const discRecord = cabinet.lineMode ? undefined : (current ?? focused ?? cabinet.records[0]);
   const discTitle = cabinet.lineMode
     ? (hasTrack(nowPlaying) ? nowPlaying.title : '等外部音乐')

@@ -69,6 +69,15 @@ const SEND = new Set([
    * 会被误判成「没装声卡」。结果走 receive 的 mic:result。
    */
   'mic:ask',
+  /**
+   * 有声音在放 / 不放了，请主进程按住（或松开）系统睡眠。
+   *
+   * 只有主进程能声明「别挂起」（`powerSaveBlocker`），页面里放音频本身不够保险：
+   * Windows 上装了声卡驱动的机器仍可能进睡眠，Mac 上合盖直接中断。
+   * 用的是 `prevent-app-suspension`（屏幕照常可以关），不是 `prevent-display-sleep`。
+   * 见 src/power-hold.ts。
+   */
+  'power:hold',
 ]);
 
 /**
