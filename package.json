@@ -23,6 +23,9 @@
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
+  "optionalDependencies": {
+    "screencapturekit-audio-capture": "^1.3.6"
+  },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
@@ -60,7 +63,8 @@
     },
     "asar": true,
     "asarUnpack": [
-      "electron/nowplaying/NowPlaying.exe"
+      "electron/nowplaying/NowPlaying.exe",
+      "**/*.node"
     ],
     "electronLanguages": [
       "zh-CN",

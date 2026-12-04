@@ -6,6 +6,7 @@ const { attachDesktopStage } = require('./desktop-stage.cjs');
 const { registerMediaScheme, attachMedia } = require('./media.cjs');
 const { attachUpdate } = require('./update.cjs');
 const { attachAudioTap } = require('./audio-tap.cjs');
+const { attachSystemAudio } = require('./system-audio-sck.cjs');
 
 if (process.env.RAVEN_DATA_DIR) app.setPath('userData', path.resolve(process.env.RAVEN_DATA_DIR));
 
@@ -109,6 +110,15 @@ app.whenReady().then(() => {
   // 但它们没有理由能起停一个系统级的抓取进程。
   const audioTap = attachAudioTap({ isMainWindow: sender => !!mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents });
   app.on('will-quit', () => { try { audioTap.stop(); } catch { /* 已经退了 */ } });
+
+  // macOS 13+ 上更省事的一条路：ScreenCaptureKit 按 App 抓播放器的音频，
+  // 不装驱动、不改系统输出，只要一次「屏幕与系统音频录制」授权。
+  // 页面先试这条，起不来（老系统 / 模块缺失）才退回上面的 tap 与虚拟声卡。
+  // 同样只认主窗口——子窗口也在跑 preload，但没有理由能起停一路系统级抓取。
+  const systemAudio = attachSystemAudio({ isMainWindow: sender => !!mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents });
+  app.on('will-quit', () => { try { systemAudio.stop(); } catch { /* 已经退了 */ } });
+  ipcMain.on('line:watch', (event, bundle) => { systemAudio.watch(event.sender, bundle); });
+  ipcMain.on('line:stop', () => { systemAudio.stop(); });
 
   // 默认一律拒绝，只放行音频输入（外部音乐的虚拟声卡）。
   // 摄像头、屏幕采集、通知、地理位置等仍然全部拒绝。

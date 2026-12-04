@@ -55,6 +55,8 @@ async function boot(locked: boolean) {
       : id === './update.cjs' ? { attachUpdate: () => ({ check: async () => ({ status: 'current' }), open: () => false }) }
       // 系统音频抓取同理：它只在 darwin 上真的起子进程，Windows 上 start() 直接返回 false。
       : id === './audio-tap.cjs' ? { attachAudioTap: () => ({ stop: () => undefined }) }
+      // SCK 那条路同理：Windows 上根本没装那个原生模块，watch 直接返回 false。
+      : id === './system-audio-sck.cjs' ? { attachSystemAudio: () => ({ watch: () => false, stop: () => undefined }) }
       : { existsSync: () => false },
     process: { env: { RAVEN_DATA_DIR: 'F:/Vibe/.qa/mock-only' }, platform: 'win32', resourcesPath: 'F:/Vibe/.qa/mock-only' }, __dirname: 'F:/Vibe/electron',
     // 主进程里有个「万一 ready-to-show 不来也要露脸」的兜底定时器，沙箱里没有 setTimeout

@@ -1,6 +1,7 @@
 import { tapPlatform } from './audio-tap-bridge.ts';
 import { openSystemAudio, type TapReason } from './system-audio.ts';
 import { askMicrophone } from './mic-access.ts';
+import { sckPlatform, startSckWatch, type SckStart } from './sck-bridge.ts';
 
 /** 一个可以拿来当「外部音乐」的音频输入设备。 */
 export type InputDevice = { id: string; label: string };
@@ -113,6 +114,24 @@ export class LineIn {
   /** 当前这条流对应的设备 id。 */
   device = '';
   /**
+   * 这一路「外部音乐」是怎么来的。
+   *
+   *   stream —— 拿到了 MediaStream（虚拟声卡，或者老的 Core Audio tap），
+   *             声音进 WebAudio，电平由 audio.ts 的 AnalyserNode 量。
+   *   sck    —— macOS 13+ 的 ScreenCaptureKit，主进程直接推电平过来，
+   *             **没有流、也不进音频图**。这条路上 `open()` 返回 null。
+   *   none   —— 没接上。
+   *
+   * 调用方必须按这个字段决定「接流」还是「接电平」，两者互斥。
+   */
+  kind: 'stream' | 'sck' | 'none' = 'none';
+  /** SCK 那一路的退订函数（关掉或换目标时要调）。 */
+  private offSck?: () => void;
+  /** SCK 电平的去处，由 App 接到播放引擎上。 */
+  private sink?: (level: number) => void;
+  /** 当前正在抓的播放器 bundle id，用来避免同一目标反复重建。 */
+  private bundle = '';
+  /**
    * 上一次失败的原因，只对 mac 那条路有意义。
    *
    * Windows 的失败都挂在 DOMException 的 name 上（NotAllowedError 之类），
@@ -121,7 +140,34 @@ export class LineIn {
    */
   lastReason: TapReason | null = null;
 
-  get active() { return !!this.stream; }
+  get active() { return !!this.stream || this.kind === 'sck'; }
+
+  /** 把 SCK 推来的电平交给播放引擎。没有接电平的那条路（流模式）调它无副作用。 */
+  forwardTo(sink: (level: number) => void) { this.sink = sink; }
+
+  /**
+   * 换一个抓取目标（用户在另一个播放器里开始放歌）。
+   *
+   * 只在 SCK 这条路上有意义：流模式下设备是固定的，没有「换个 App」这回事。
+   * 目标没变就直接返回，否则每来一次 now-playing 快照都要重建一路抓取，
+   * 那样每次切歌都会掉一帧电平。
+   */
+  async retarget(bundle: string) {
+    if (this.kind !== 'sck') return;
+    const next = String(bundle || '');
+    if (!next || next === this.bundle) return;
+    await this.startSck(next);
+  }
+
+  /** 起（或重建）SCK 那一路。失败时把 off 清掉，免得 close() 里对着旧句柄发 stop。 */
+  private async startSck(bundle: string): Promise<SckStart> {
+    this.offSck?.();
+    this.offSck = undefined;
+    this.bundle = String(bundle || '');
+    const result = await startSckWatch(this.bundle, level => this.sink?.(level));
+    if (result.ok) this.offSck = result.off;
+    return result;
+  }
 
   /**
    * 接上外部音乐。
@@ -133,10 +179,28 @@ export class LineIn {
    * 之所以放在同一个方法里而不是叫 openCable/openTap 两个名字：调用方（App）
    * 关心的是「接上外部音乐」，它不该知道这台机器用哪种方式做到。
    */
-  async open(): Promise<MediaStream> {
+  async open(bundle = ''): Promise<MediaStream | null> {
     this.close();
     this.lastReason = null;
     if (tapPlatform() === 'darwin') {
+      /**
+       * 先试 ScreenCaptureKit（macOS 13+）。它比虚拟声卡好三个档次：
+       * 不用装驱动、不改系统输出、按 App 抓而不会把自己的环境音也抓回来。
+       * 只要这条路通，`open()` 返回 null——没有流，电平由主进程推（见 src/sck-bridge.ts）。
+       *
+       * 三种失败分开处理，因为下一步动作完全不同：
+       *   denied      —— 用户拒绝了授权，只能请他点「允许」，如实抛出去
+       *   missing     —— 原生模块没用上（老系统 / 装包缺文件），落到下面的老路
+       *   unsupported —— 没有 preload（探针窗口），同样落到老路
+       */
+      if (sckPlatform()) {
+        const sck = await this.startSck(bundle);
+        if (sck.ok) { this.kind = 'sck'; this.device = '系统音频'; return null; }
+        if (sck.reason === 'denied') {
+          this.lastReason = 'denied';
+          throw new DOMException('系统拒绝了系统音频权限', 'NotAllowedError');
+        }
+      }
       // macOS 上先试虚拟声卡（BlackHole）。系统音频直抓（Core Audio tap）需要
       // 「系统音频录制」授权，而那条授权在 macOS 27 上既不出弹窗、也写不进 TCC 库，
       // 只有从已获授权的终端启动才拿得到数据（详见 docs/macOS-实测记录.md）。

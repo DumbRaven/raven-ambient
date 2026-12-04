@@ -23,14 +23,17 @@ function names(constant: string): string[] {
 const SEND = names('SEND');
 const RECEIVE = names('RECEIVE');
 
-test('页面能发的通道：十一个，一个不多', () => {
+test('页面能发的通道：十三个，一个不多', () => {
   // 检查更新占两条：update:check 发「请你查一下」，update:open 发「去下载」。
   // 后者不带参数——要打开的地址由主进程自己缓存，页面给的一律丢掉。
   //
-  // mac 系统音频也占两条：tap:start / tap:stop。Windows 上不存在这一对——
-  // 那边页面自己 getUserMedia 拿虚拟声卡，不需要主进程帮忙。
+  // mac 系统音频占四条：老的 tap:start / tap:stop（Core Audio 子进程），
+  // 新的 line:watch / line:stop（ScreenCaptureKit 按 App 抓）。
+  // Windows 上都不存在——那边页面自己 getUserMedia 拿虚拟声卡，不需要主进程帮忙。
   assert.deepEqual(SEND, [
     'focus:action',
+    'line:stop',
+    'line:watch',
     'media:request',
     'mic:ask',
     'now:action',
@@ -44,10 +47,12 @@ test('页面能发的通道：十一个，一个不多', () => {
   ]);
 });
 
-test('主进程能推的通道：十个，一个不多', () => {
+test('主进程能推的通道：十二个，一个不多', () => {
   assert.deepEqual(RECEIVE, [
     'focus:press',
     'focus:snapshot',
+    'line:level',
+    'line:state',
     'media:message',
     'mic:result',
     'now:snapshot',

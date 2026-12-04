@@ -78,6 +78,17 @@ const SEND = new Set([
    * 见 src/power-hold.ts。
    */
   'power:hold',
+  /**
+   * macOS 上请主进程抓「外部播放器」自己的音频（ScreenCaptureKit，按 App 抓）。
+   * 参数是现在播放器的 bundle id，页面从系统媒体会话拿到；空字符串表示
+   * 「先挂上，等我知道是谁在放再说」。
+   *
+   * 与上面 tap:start / tap:stop 那条老路并存：SCK 能用时走这条（macOS 13+ 才有），
+   * 用不了才退回 tap（Core Audio 子进程）或虚拟声卡。三者的取舍见
+   * electron/system-audio-sck.cjs 顶部。
+   */
+  'line:watch',
+  'line:stop',
 ]);
 
 /**
@@ -128,6 +139,19 @@ const RECEIVE = new Set([
    * 文件系统；而且这段数据一进页面就会被喂进 WebAudio，没有落盘的必要。
    */
   'tap:chunk',
+  /**
+   * SCK 那条路的两个回话通道（与 line:watch / line:stop 成对）。
+   *
+   *   line:level —— 一个 0~1 的原始 RMS。静音时主进程主动推 0，
+   *                 因为 SCK 在没声音的时候一块数据都不给（见 electron/system-audio-sck.cjs）。
+   *   line:state —— 这条路的状态：`{ok:true, reason}` 已挂上 / `{ok:false, reason}`
+   *                 起不来（reason 三选一：missing 模块缺失 / denied 没授权 / error 出错了）。
+   *
+   * ⚠ 这段注释里不要出现单引号字符串：tests/channels.test.ts 用正则从两个 Set 里
+   * 抽所有单引号字面量来守白名单。
+   */
+  'line:level',
+  'line:state',
 ]);
 
 contextBridge.exposeInMainWorld('raven', {

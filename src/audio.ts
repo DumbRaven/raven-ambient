@@ -7,6 +7,17 @@ import { loudnessGain, measureLevel } from './loudness.ts';
 type Voice = { source: AudioBufferSourceNode; gain: GainNode; duck: GainNode; filter: BiquadFilterNode; pan: StereoPannerNode; clip: WaveShaperNode; envelope: DuckEnvelope; coverId?: string; depth: number; loudness: number };/** 一块唱盘：一个音频元素加它自己的音量，两块交替用来做切歌过渡。 */
 type Deck = { el: HTMLAudioElement; gain: GainNode; level: number; url?: string; owner?: number };
 export type AudioStatus = { playing: boolean; musicPlaying: boolean; ducked: boolean; level: number; currentTime: number; duration: number; lineInput: number; lineLive: boolean; ambientIds: string[] };
+/**
+ * ScreenCaptureKit 那一路的判定门限。
+ *
+ * 不用 lineFloor 那套自适应：抓的是某个 App 的音轨，静音时就是零帧（实测），
+ * 没有回环底噪可校准。
+ * 这组数字来自 Mac 实测——网易云中位 -34.8dB（约 0.018 RMS）、静音 0 帧，
+ * 所以 0.004 落在两者之间很宽的空档里，不会误触发也不会漏触发。
+ */
+const SCK_THRESHOLD = 0.004;
+const SCK_HYSTERESIS = 0.0016;
+
 const initialStatus: AudioStatus = { playing: false, musicPlaying: false, ducked: false, level: 0, currentTime: 0, duration: 0, lineInput: 0, lineLive: false, ambientIds: [] };
 
 /**
@@ -60,6 +71,15 @@ export class AmbientEngine {
   private lineSamples?: Float32Array<ArrayBuffer>;
   private lineSource?: MediaStreamAudioSourceNode;
   private lineLevel = 0;
+  /**
+   * SCK 模式下的外部电平（原始 RMS，不是 0~1 的显示值）。
+   *
+   * 和 lineSource 是互斥的两条路：有流就没有这个，有这个就没有流。
+   * 分成两份而不是统一一个字段，是因为量纲来源不同（一份自己算、一份主进程推），
+   * 混在一起排查时会分不清「没声音」和「没收到消息」。
+   */
+  private extRms = 0;
+  private extLive = false;
   /** 每拍测到的原始 RMS，给界面画波形。status 是节流后给 React 的，不够新。 */
   private live = 0;
   /**
@@ -232,6 +252,34 @@ export class AmbientEngine {
     // 这一下如果被节流吞掉，界面上的电平条会一直留着。这里强制发一次。
     if (had) { this.lastEmitted = undefined; this.emit(); }
   }
+
+  /**
+   * 接上外部电平（SCK 模式）。
+   *
+   * 与 attachLineIn 的区别：这里没有流、不进音频图。外部音乐本来就由别的 App
+   * 直接放给扬声器，我们只借它的音量数字做避让判断，所以不重复出声、也不回环。
+   */
+  attachExternalLevel() {
+    this.init();
+    this.extLive = true;
+    this.extRms = 0;
+    this.tick();
+  }
+
+  /** 主进程推来的电平。非有限值按 0 处理，别让一个 NaN 把包络永久粘住。 */
+  setExternalLevel(level: number) {
+    this.extRms = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+    // 这里不主动 tick：主进程 90ms 推一次，tick 自己按 80ms 跑着，足够了。
+    // 主动 tick 只会把 emit 的节流撑爆，反而更卡。
+  }
+
+  detachExternalLevel() {
+    const had = this.extLive;
+    this.extLive = false;
+    this.extRms = 0;
+    this.tick();
+    if (had) { this.lastEmitted = undefined; this.emit(); }
+  }
   /**
    * 正在响的那个声音的原始 RMS，给播放卡上的实时波形用。
    *
@@ -259,9 +307,12 @@ export class AmbientEngine {
       this.lineAnalyser.getFloatTimeDomainData(this.lineSamples);
       lineRms = Math.sqrt(this.lineSamples.reduce((sum, n) => sum + n * n, 0) / this.lineSamples.length);
     }
-    this.lineLevel = Math.min(1, lineRms * 5);
+    // SCK 那条路没有音频图，电平是主进程推来的；这里统一成「外部音乐的 RMS」
+    const extRms = this.lineSource ? lineRms : this.extRms;
+    const external = !!this.lineSource || this.extLive;
+    this.lineLevel = Math.min(1, extRms * 5);
     this.status.lineInput = this.lineLevel;
-    this.status.lineLive = !!this.lineSource;
+    this.status.lineLive = external;
     // 校准：环境音自己在响、而外部没有音乐时，回环里的电平就是这台机器「安静」的样子。
     if (!this.lineSource) {
       this.lineFloor = 0;
@@ -280,16 +331,26 @@ export class AmbientEngine {
     }
     // 外部音乐要高出底噪一截才算「在响」；下限 0.011 保证环境音很轻时判定依然灵敏。
     const lineFloor = Math.max(this.lineFloor * 1.8, 0.011);
-    const rms = this.lineSource ? lineRms : localRms;
+    const rms = external ? extRms : localRms;
     const now = this.ctx.currentTime;
-    const playing = this.status.musicPlaying || !!this.lineSource;
+    const playing = this.status.musicPlaying || external;
     const enabled = this.mix?.ducking ?? true;
     // 每个声部按自己的封面手感独立推进包络，互不影响
     let deepest = 0;
     for (const voice of this.voices.values()) {
       const profile = duckProfile(voice.coverId, voice.depth);
       // 外部音乐模式下，门限拉到校准值：底噪抬高时固定阈值会永远不触发
-      const tuned = this.lineSource ? { ...profile, threshold: lineFloor, hysteresis: lineFloor * 0.22 } : profile;
+      /**
+       * 门限分三种情形，别合并：
+       *   回环（虚拟声卡 / tap）—— 跟校准出来的 lineFloor，底噪随机器状态变
+       *   SCK —— 固定门限，实测静音是零帧、有声至少 0.018 RMS，中间空档很宽
+       *   本地音乐 —— 用封面自带的手感 profile
+       */
+      const tuned = this.lineSource
+        ? { ...profile, threshold: lineFloor, hysteresis: lineFloor * 0.22 }
+        : this.extLive
+          ? { ...profile, threshold: SCK_THRESHOLD, hysteresis: SCK_HYSTERESIS }
+          : profile;
       const level = voice.envelope.step(rms, now, playing, enabled, tuned);
       if (level > deepest) deepest = level;
       voice.duck.gain.setTargetAtTime(duckGain(level, voice.depth), now, 0.04);
@@ -303,7 +364,7 @@ export class AmbientEngine {
     this.status.currentTime = this.music?.currentTime ?? 0;
     this.status.duration = Number.isFinite(this.music?.duration) ? this.music!.duration : 0;
     this.emit();
-    const needsTick = !this.destroyed && (playing || !!this.lineSource || [...this.voices.values()].some(voice => voice.envelope.active));
+    const needsTick = !this.destroyed && (playing || external || [...this.voices.values()].some(voice => voice.envelope.active));
     if (needsTick && this.timer === undefined) this.timer = setInterval(() => this.tick(), 80);
     if (!needsTick && this.timer !== undefined) { clearInterval(this.timer); this.timer = undefined; }
   }

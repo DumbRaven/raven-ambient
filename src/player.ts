@@ -301,6 +301,10 @@ export class RoomPlayer {
   /** 接上外部音乐（虚拟声卡抓来的那股声音）。接上后避让就按它的响度来压环境音。 */
   attachLineIn(stream: MediaStream) { this.engine.attachLineIn(stream); this.emit(); }
   detachLineIn() { this.engine.detachLineIn(); this.emit(); }
+  /** SCK 那条路没有流，只有电平：接上、喂数、摘下三个动作要分开暴露。 */
+  attachExternalLevel() { this.engine.attachExternalLevel(); this.emit(); }
+  setExternalLevel(level: number) { this.engine.setExternalLevel(level); }
+  detachExternalLevel() { this.engine.detachExternalLevel(); this.emit(); }
     /**
     * 排一次播放。这是整个播放器的中枢，所有「该不该响、响什么」都汇到这里。
     *

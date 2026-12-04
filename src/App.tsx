@@ -428,6 +428,18 @@ export default function App() {
     };
   }, [cabinet.lineMode, cabinet.order, cabinet.records, status.currentId, status.musicPlaying, status.currentTime, status.duration, nowPlaying]);
 
+  /**
+   * 外部播放器换了一个（Apple Music → 网易云那种），SCK 那一路必须重新指目标。
+   *
+   * 不重指的结果是：界面已经显示新播放器的歌名，避让却还在跟上一个 App 的音量——
+   * 「放了歌但环境音不退让」。只在 SCK 模式下有意义；流模式设备是固定的，
+   * retarget 内部会直接返回，不会白起一路抓取。
+   */
+  useEffect(() => {
+    if (!cabinet.lineMode) return;
+    void line.current.retarget(nowPlaying.app);
+  }, [cabinet.lineMode, nowPlaying.app]);
+
   const artFor = (record: RecordItem) => pickSleeve(record.id, launchSeed);
   const selected = (record: RecordItem) => (record.category === 'music' ? cabinet.queue : cabinet.ambience).includes(record.id);
   // 「这一张在响吗」不能只看 status.playing：那是引擎级语义（任意一路在响就算），
@@ -483,14 +495,25 @@ export default function App() {
     if (!next) {
       line.current.close();
       player.current?.detachLineIn();
+      // SCK 那条路没有流，detachLineIn 管不到它，得单独摘一次电平
+      player.current?.detachExternalLevel();
       change({ lineMode: false });
       return;
     }
     // 先把模式打开：订阅元数据这件事与音频来源无关，抓音频失败也不该把它拦下来。
     change({ lineMode: true });
     try {
-      const stream = await line.current.open();
-      player.current?.attachLineIn(stream);
+      const stream = await line.current.open(nowPlaying.app);
+      if (line.current.kind === 'sck') {
+        /**
+         * 这条路没有流：声音由播放器直接放给扬声器，我们只借它的电平。
+         * 所以接的是「外部电平」而不是「外部流」，播放卡上的波形也走这一份。
+         */
+        player.current?.attachExternalLevel();
+        line.current.forwardTo(level => player.current?.setExternalLevel(level));
+      } else if (stream) {
+        player.current?.attachLineIn(stream);
+      }
       // 成功也可能是「接上了但没声音」（mac 的 silent：两秒半内没见到非零字节）。
       // 播放器暂停着的时候这是正常结果，所以不能算失败、不能弹提示；
       // 但如果用户正在放歌还没声音，那就是权限没给——把话留在设置面板里。
@@ -620,9 +643,14 @@ export default function App() {
         // 没声卡时歌名照样能显示，退回本地反而把拿得到的信息也关掉了。
         if (saved.lineMode) {
           try {
-            const stream = await line.current.open();
-            if (!active) { for (const track of stream.getTracks()) track.stop(); return; }
-            player.current?.attachLineIn(stream);
+            const stream = await line.current.open(nowPlaying.app);
+            if (!active) { for (const track of stream?.getTracks() ?? []) track.stop(); return; }
+            if (line.current.kind === 'sck') {
+              player.current?.attachExternalLevel();
+              line.current.forwardTo(level => player.current?.setExternalLevel(level));
+            } else if (stream) {
+              player.current?.attachLineIn(stream);
+            }
             // 与 toggleLineMode 同一条规则：silent 也算接上了，只是把话留在面板里。
             if (line.current.lastReason) setLineHint(systemAudioHint(line.current.lastReason));
           } catch (error) {
