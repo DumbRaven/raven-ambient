@@ -202,9 +202,19 @@ function attachSystemAudio({ isMainWindow }) {
            * 或者播放器刚退出。先如实说「挂上了、还没目标」，3 秒后再找一次。
            * 这里不能报错：页面在 line mode 里等一下就会有 now-playing。
            */
-          const permission = typeof mod.AudioCapture?.verifyPermissions === 'function'
-            ? await mod.AudioCapture.verifyPermissions().catch(() => null)
-            : null;
+          /**
+           * verifyPermissions 是**同步**的（直接返回 {granted, message}），
+           * 别对它调 .catch —— 那会抛 "catch is not a function"，然后被外层
+           * catch 当成抓取失败，而且错误文本里带 permission 字样，会被
+           * looksLikePermission 误判成「用户拒绝了授权」，让用户白跑设置页。
+           * 这里两种形状都接：万一以后改成 Promise 也不会坏。
+           */
+          const permission = (() => {
+            try {
+              const raw = typeof mod.AudioCapture?.verifyPermissions === 'function' ? mod.AudioCapture.verifyPermissions() : null;
+              return raw && typeof raw.then === 'function' ? null : raw;
+            } catch { return null; }
+          })();
           if (permission && permission.granted === false) {
             send(sender, 'line:state', { ok: false, reason: 'denied', detail: permission.message });
             return;
