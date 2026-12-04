@@ -47,6 +47,7 @@
       "dist/**/*",
       "electron/**/*",
       "build/raven-logo.png",
+      "node_modules/screencapturekit-audio-capture/**/*",
       "package.json",
       "!electron/nowplaying/NowPlaying.cs"
     ],
@@ -64,7 +65,7 @@
     "asar": true,
     "asarUnpack": [
       "electron/nowplaying/NowPlaying.exe",
-      "**/*.node"
+      "node_modules/screencapturekit-audio-capture/**/*.node"
     ],
     "electronLanguages": [
       "zh-CN",
