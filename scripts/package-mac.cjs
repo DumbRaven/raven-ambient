@@ -43,7 +43,25 @@ const build = {
   electronVersion,
   electronDist: path.join(root, 'node_modules/electron/dist'),
   directories: { output: path.join(root, 'release') },
-  extraResources: [{ from: path.join(root, 'build/raven-logo.png'), to: 'raven-logo.png' }],
+  extraResources: [
+    { from: path.join(root, 'build/raven-logo.png'), to: 'raven-logo.png' },
+    /**
+     * ScreenCaptureKit 那个原生模块**不进 asar**：electron-builder 只把生产依赖里
+     * 实际被引用的收进去，而这个包是 optionalDependencies、Windows 上根本不装，
+     * 走依赖树发现不到；何况 .node 放在 asar 里也加载不了（Electron 只当它是压缩数据）。
+     *
+     * 所以整棵拷到 Resources/sck/node_modules/，由 electron/system-audio-sck.cjs
+     * 按 process.resourcesPath 拼绝对路径 require。三个包缺一不可：
+     *   screencapturekit-audio-capture —— 本体（dist + prebuilds）
+     *   node-gyp-build                 —— 它用它在运行时定位 .node
+     *   ws                             —— dist/index.js 顶层就 require('./service')，服务端起 ws
+     * 少一个的表现都只是 `Cannot find module`，然后静默退回虚拟声卡那条老路。
+     */
+    ...['screencapturekit-audio-capture', 'node-gyp-build', 'ws'].map(name => ({
+      from: path.join(root, 'node_modules', name),
+      to: `sck/node_modules/${name}`,
+    })),
+  ],
   // NowPlaying.exe 在 mac 包里没有任何用处（也编不出来了），不带。
   //
   // 但 audiotee 必须**解到 asar 外面**：它是可执行文件，被塞进 asar 之后没法 spawn
