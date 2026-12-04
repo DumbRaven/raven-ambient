@@ -21,15 +21,17 @@ export const rawAudio: MediaTrackConstraints = {
 };
 
 /**
- * 虚拟声卡的名字特征。
+ * 虚拟声卡的名字特征——**这是兜底那条路**，不是主路。
  * 不写死设备 id：每台机器上虚拟声卡的 id 都不一样，而且重装驱动会变；
  * 但驱动装好后设备名是固定的，按名字找比按 id 找稳。
  *
  *   Windows ——「CABLE Output (VB-Audio Virtual Cable)」，A+ 版也带同样字样。
- *   macOS   ——「BlackHole 2ch」。Mac 上没有 VB-Cable，BlackHole 是事实标准；
- *              系统音频直抓（Core Audio tap）那条路要「系统音频录制」授权，
- *              而那条授权在 macOS 27 上不出弹窗也写不进 TCC 库（实测），
- *              只有从已获授权的终端启动才拿得到数据，所以 Mac 上只能走虚拟声卡。
+ *   macOS   ——「BlackHole 2ch」。2026-12-04 起 mac 的主路是 ScreenCaptureKit
+ *              （`src/sck-bridge.ts` → `electron/system-audio-sck.cjs`），
+ *              不需要任何驱动，也不动系统输出设备；BlackHole 只在 SCK 拿不到
+ *              （老系统、权限没开、原生模块缺失）时才用。
+ *              早先那版注释说「Mac 上只能走虚拟声卡」，那是 SCK 之前的结论，
+ *              已被实测推翻，别再照着它改回去。
  */
 export const cablePattern = /cable\s*(output|out)|vb-?audio\s*(virtual\s*)?cable|blackhole/i;
 

@@ -844,3 +844,50 @@ open -a "$HOME/Vibe-bold/release/mac-arm64/Raven Ambient.app" --args --remote-de
 
 - 用户正常双击打开时，第一次会由系统弹「Raven Ambient 想要访问麦克风」，允许一次即可；重打包（ad-hoc 重签）之后可能需要重新允许一次——这是没有 Developer ID 的代价，已写进已知限制。
 - 同一份代码同步到 Mac（`git bundle`）后 `pickAsset` 在真机上返回 `-mac-arm64.zip`，与 `tests/update-asset.test.ts` 一致。
+
+## 十五、2026-12-04：不装虚拟声卡抓系统音频（ScreenCaptureKit）
+
+用户的原话是「这个能不能集成在软件里解压即用」，问的是 BlackHole。答案是不能：
+`BlackHole.driver` 是 HAL 插件，必须放进 `/Library/Audio/Plug-Ins/HAL/` 再重启 `coreaudiod`，
+需要管理员权限，而且它是 GPLv3。所以改走系统自带的 ScreenCaptureKit。
+
+### 探针先量清楚四件事（`~/sck-probe/`，用 `screencapturekit-audio-capture@1.3.6`）
+
+| 场景 | 10~12 秒内收到的帧 | 中位电平 | 峰 |
+| --- | --- | --- | --- |
+| 什么都没放 | **0 帧** | — | — |
+| `afplay -v 2.0` 放一段环境音 | 489 帧 | −39.2 dB | −25.0 dB |
+| 按 App 抓网易云（正在放歌） | 503 帧 | **−34.8 dB** | **−19.2 dB** |
+| 停播之后 | **4 帧** | — | — |
+| App 最小化、完全隐藏 | 302 帧 | −30.4 dB | — |
+
+- **静音时零帧**，所以「安静」可以用「1.5 秒没收到块」判，不需要看采样值。
+- **系统音量 80 与 15，抓到的中位电平是 −31.1 / −31.3 dB**：抓的是 App 的音轨而不是扬声器输出。用户把音量拧到很小，避让照样会触发——这比 BlackHole 那条路（必须把输出切到虚拟设备）在体验上是本质区别。
+- **隐藏窗口照样能抓**，所以「最小化到 Dock 继续听」不会让避让失效。
+
+### 权限：两个启动方式，两个结论
+
+- `open -a …` 启动（= 用户双击）：`line:state {ok:false, reason:'denied'}`，`detail` 是 `Screen Recording permission is not granted or no applications are available.`，而且**屏幕上没有弹窗**。
+- SSH 里 `nohup …/Contents/MacOS/Raven Ambient --remote-debugging-port=9222` 启动：**能抓到**，6 秒 57 帧、max 0.186（当时网易云正在放《晴天》）。
+  原因还是责任进程那一条（见第十四节）：SSH 启动时责任进程是 `sshd-keygen-wrapper`，它早先为了允许 `screencapture` 已经拿到了屏幕录制授权。
+- 打开 `x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture` 看到的面板名是 **「录屏与系统录音」**，分两节：
+  上面「屏幕与系统录音」列 `DSH Computer Use`(开)、`Electron`(开)、**`Raven Ambient`(关)**、`sshd-keygen-wrapper`(开)；
+  下面「仅系统录音」有两条 `Raven Ambient`(都开)。
+  **也就是说程序已经在列表里，缺的只是上面那条开关——打开它即可，不需要手动「+」添加。**
+
+### 打包：原生模块不进 asar
+
+`npm run package:mac` 之后要能看到 `Contents/Resources/sck/node_modules/` 下三个包
+（`screencapturekit-audio-capture`、`node-gyp-build`、`ws`）。实测三处坑：
+
+1. electron-builder **不会**把 optionalDependencies 收进 asar，日志只有一句 `no node modules returned while searching directories`。
+2. `files` 里写 `node_modules/...` 对它不生效。
+3. `scripts/package-mac.cjs` 自己构造 build 对象时会覆盖 `package.json` 里的 `build.mac.extraResources`——两个地方都得声明。
+
+少放任何一个包时症状都是「静默退回虚拟声卡」，不会报错，所以只能靠 `ls` 这个目录来确认。
+
+### 一个只有打包后才暴露的 bug
+
+`AudioCapture.verifyPermissions()` 是**同步**函数，早先的代码对它 `.catch(…)`，于是抛出
+`mod.AudioCapture.verifyPermissions(...).catch is not a function`；而错误文本里含 "permission"，
+被 `looksLikePermission` 的正则命中，**把打包问题伪装成「用户拒绝授权」**。改完才拿到真实的 denied/detail。

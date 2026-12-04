@@ -72,12 +72,15 @@ test('五种结局各有各的说法，不能混成一句', () => {
   // 没权限那句必须指出具体去哪开——用户看到「没权限」之后唯一想问的就是这个。
   assert.ok(hints.denied.includes('系统设置'), '没权限时要指路到系统设置');
   assert.ok(hints.denied.includes('录屏与系统录音'), '要写出面板名');
-  assert.ok(hints.denied.includes('仅系统录音'), '要写出具体那一节');
+  // 2026-12-04 在 macOS 27.2.1 上截图确认：面板里分两节，要开的是上面
+  // 「屏幕与系统录音」那一节；下面「仅系统录音」是旧 AudioTap 那一类授权，
+  // 开了也抓不到。断言写死成「仅系统录音」的话，会把用户引到错的那一节。
+  assert.ok(hints.denied.includes('屏幕与系统录音'), '要写出具体那一节');
 
   // silent 是「接上了但没听到声音」，最可能的原因还是同一个权限开关，
   // 所以它也得指路到同一处——但说法必须和 denied 不同，否则用户会以为
   // 「程序说没权限」和「程序接上了」是同一件事。
-  assert.ok(hints.silent.includes('仅系统录音'), 'silent 要指到具体那一节');
+  assert.ok(hints.silent.includes('屏幕与系统录音'), 'silent 要指到具体那一节');
   assert.ok(hints.silent.includes('正在播放'), 'silent 要先排除「根本没在放」这一种');
 
   // 缺程序是打包事故，用户自己修不了，别让他去翻设置。
