@@ -1202,6 +1202,7 @@ export default function App() {
         noCable={noCable}
         lineHint={lineHint}
         status={status}
+        nowPlaying={nowPlaying}
         sleepUntil={sleepUntil}
         remaining={remaining}
         imageInput={imageInput}

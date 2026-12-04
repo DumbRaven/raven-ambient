@@ -7,6 +7,9 @@ import { trackTransitions, transitionHints, transitionNames, type Cabinet, type 
 import { checkForUpdate, openDownload } from './update-bridge';
 import { noCableHint } from './line-in.ts';
 import { tapPlatform } from './audio-tap-bridge.ts';
+import { nativeAudioPlatform } from './system-audio-bridge.ts';
+import { appLabel, type NowPlaying } from './now-playing';
+import { lineStatusText } from './line-status';
 import type { UpdateReply } from './update-state';
 
 /**
@@ -15,7 +18,7 @@ import type { UpdateReply } from './update-state';
  * 每一项都是「一件具体的事」，所以按组排，不放总说明——用户是来找某一项的，
  * 不是来读目录的。说明文字只在「为什么值得做」这一层出现（比如清理只删封面图）。
  */
-export default function SettingsModal({ cabinet, busy, background, lineError, noCable, lineHint, status, sleepUntil, remaining, imageInput, onChange, onClearBackground, onToggleLineMode, onClearCoverCache, onSetSleep }: {
+export default function SettingsModal({ cabinet, busy, background, lineError, noCable, lineHint, status, nowPlaying, sleepUntil, remaining, imageInput, onChange, onClearBackground, onToggleLineMode, onClearCoverCache, onSetSleep }: {
   cabinet: Cabinet;
   busy: string;
   background: string;
@@ -30,6 +33,8 @@ export default function SettingsModal({ cabinet, busy, background, lineError, no
    */
   lineHint: string;
   status: { lineInput: number; ducked: boolean; lineLive: boolean };
+  /** 当前的媒体会话。只用它的 `app` 告诉用户「正在跟随哪个播放器」。 */
+  nowPlaying: NowPlaying;
   sleepUntil: number;
   remaining: number;
   imageInput: RefObject<HTMLInputElement | null>;
@@ -89,6 +94,10 @@ export default function SettingsModal({ cabinet, busy, background, lineError, no
   const version = update?.current ?? '';
 
   const mac = tapPlatform() === 'darwin';
+  // 两个平台现在都走系统自带能力（mac 是 ScreenCaptureKit、Windows 是进程回环），
+  // 都不用改系统输出设备；只有回退到虚拟声卡那台机器才该提 CABLE Input。
+  const native = nativeAudioPlatform();
+  const player = appLabel(nowPlaying.app);
 
   return (
     <>
@@ -116,8 +125,10 @@ export default function SettingsModal({ cabinet, busy, background, lineError, no
       <div className="settings-group">
         <h3>外部音乐</h3>
         <p>
-          {mac
-            ? <>打开开关后，系统会问一次「能不能录系统声音」。<span>外部音乐会在响起时压低环境音。</span></>
+          {native && !noCable
+            ? (mac
+              ? <>打开开关后，第一次要去「系统设置 → 隐私与安全性 → 录屏与系统录音」里，把上面那一节里本程序的开关打开，再退出重开一次。<span>外部音乐会在响起时压低环境音。</span></>
+              : <>直接打开下面的开关就好，不用改系统输出，也不用装虚拟声卡。<span>外部音乐会在响起时压低环境音。</span></>)
             : noCable
             ? <>装好之后，把播放器的输出切到 CABLE Input。<span>外部音乐会在响起时压低环境音。</span></>
             : <>把播放器的输出切到 CABLE Input，再打开下面的开关。<span>外部音乐会在响起时压低环境音。</span></>}
@@ -134,31 +145,16 @@ export default function SettingsModal({ cabinet, busy, background, lineError, no
           <div className="line-in-meter" aria-label="外部音乐电平">
             <span style={{ '--level': `${Math.round(status.lineInput * 100)}%` } as CSSProperties} />
             <small>
-              {status.lineInput > 0.02
-                ? status.ducked
-                  ? '收到外部音乐 · 环境音正在退让'
-                  : '收到外部音乐 · 环境音没有退让'
-                : /* 设备被拔掉、或者被别的程序抢走之后，lineLive 会变 false，
-                     而 lineInput 在没声音的时候本来就一直是 0——只读 lineInput
-                     的话，「已接上虚拟声卡，等待声音」这句话在源断开后照样成立，
-                     用户会一直等一个已经不可能来的声音。
-                     往下分三种，各自只占一行、互不重复：
-                     - lineError：可重试的失败（权限/占用/格式）。具体原因和「再试一次」
-                       在下面的错误块里，这里只说状态，否则同一件事说两遍。
-                       措辞必须是中性的「没接通」而不是「没接上声卡」——这三种失败里
-                       声卡是装着的，说成没装就成了假话（用户会去重装一个已经装好的东西）。
-                     - noCable：这台机器没装虚拟声卡。它不是失败，是常态，所以没有
-                       「再试一次」——点了必然再失败。说明怎么办的那句话并进 state。
-                     - 其余：连上过但断了，重连有意义，才让人去关开一次。 */
-                  lineError
-                  ? '外部音乐没有接通'
-                  : lineHint
-                  ? lineHint
-                  : noCable
-                  ? noCableHint()
-                  : status.lineLive
-                  ? '已接上音频来源，等待声音'
-                  : '音频来源断开了 · 关掉再打开这个开关可以重连'}
+              {lineStatusText({
+                player,
+                level: status.lineInput,
+                ducked: status.ducked,
+                live: status.lineLive,
+                error: lineError,
+                hint: lineHint,
+                cableMissing: noCable,
+                cableHint: noCableHint(),
+              })}
             </small>
           </div>
         )}
