@@ -891,3 +891,10 @@ open -a "$HOME/Vibe-bold/release/mac-arm64/Raven Ambient.app" --args --remote-de
 `AudioCapture.verifyPermissions()` 是**同步**函数，早先的代码对它 `.catch(…)`，于是抛出
 `mod.AudioCapture.verifyPermissions(...).catch is not a function`；而错误文本里含 "permission"，
 被 `looksLikePermission` 的正则命中，**把打包问题伪装成「用户拒绝授权」**。改完才拿到真实的 denied/detail。
+
+### 打开开关之后（2026-12-04 17:52 复测）
+
+用户把「屏幕与系统录音」里 Raven Ambient 那条打开之后，改用 `open -a` 启动（就是双击那条路）复测：
+`line:watch` 直接 `{ok:true}`，网易云放着《晴天》时 6 秒收到 **57 帧、max 0.0907**；
+设置面板「外部音乐」那组显示 **「收到外部音乐 · 环境音正在退让」**——也就是 SCK 的电平真的进了避让包络，
+不再是 BlackHole 那条路。**结论：这条路在真实双击启动下可用，前提只是那一个开关。**
