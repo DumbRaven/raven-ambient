@@ -81,8 +81,15 @@ class Snapshot {
     public string status = "";
     public string cover = "";      // 封面 base64（data URL 前缀由调用方补）
     public bool playing = false;
+    /// <summary>
+    /// 另外还有谁正在放（AUMID）。只收「真的在播」的：界面会写「X 也在放」，
+    /// 用户抬头就能听见，不能是句假话。暂停的不进这个表。
+    /// </summary>
+    public List<string> others = new List<string>();
 
-    public string Key() { return app + "\u0001" + title + "\u0001" + artist + "\u0001" + status + "\u0001" + cover.Length; }
+    // others 也要进 Key：同时开的两个播放器换了一个（另一个停了/又开始放），
+        // 界面那句「还有谁也在放」得跟着变，不能等换歌才刷新。
+        public string Key() { return app + "\u0001" + title + "\u0001" + artist + "\u0001" + status + "\u0001" + cover.Length + "\u0001" + string.Join(",", others); }
 
     // 手写 JSON：字段少、要转义的只有文本，避免引入依赖
     public string ToJson() {
@@ -94,8 +101,19 @@ class Snapshot {
           .Append(",\"status\":").Append(Quote(status))
           .Append(",\"playing\":").Append(playing ? "true" : "false")
           .Append(",\"cover\":").Append(Quote(cover))
+          .Append(",\"others\":").Append(QuotedList(others))
           .Append('}');
         return sb.ToString();
+    }
+
+    /// <summary>字符串数组的 JSON。空数组就是 []，调用方不用判空。</summary>
+    static string QuotedList(List<string> items) {
+        var sb = new StringBuilder("[");
+        for (int i = 0; i < items.Count; i++) {
+            if (i > 0) sb.Append(',');
+            sb.Append(Quote(items[i]));
+        }
+        return sb.Append(']').ToString();
     }
 
     static string Quote(string s) {
@@ -247,6 +265,17 @@ class Program {
         var snap = new Snapshot();
         try {
             snap.app = best.SourceAppUserModelId ?? "";
+            // 顺手记下「另外还有谁在放」。同一秒里两个播放器都在响时，界面得说得清
+            // 跟的是谁、还有谁在响；否则用户只看到一个名字，会以为另一个被忽略了。
+            foreach (var s in sessions) {
+                string other = s.SourceAppUserModelId ?? "";
+                if (other.Length == 0 || other == snap.app || snap.others.Contains(other)) continue;
+                try {
+                    if (s.GetPlaybackInfo().PlaybackStatus
+                        != GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing) continue;
+                } catch { continue; }
+                snap.others.Add(other);
+            }
             var props = Win.Get(best.TryGetMediaPropertiesAsync());
             snap.title = props.Title ?? "";
             snap.artist = props.Artist ?? "";

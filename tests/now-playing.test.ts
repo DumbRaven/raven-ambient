@@ -67,6 +67,29 @@ test('解析原始 JSON：字段缺失不炸，playing 以 status 为准', () =>
   assert.equal(bare.cover, '');
 });
 
+test('同时开两个播放器时，把「还有谁在放」也带出来', () => {
+  const parsed = parseNowPlaying({
+    app: 'Chrome', title: 'play.html', status: 'Playing',
+    // 上游给的是 AUMID（PotPlayer 那个是 exe 名），到这儿必须都换成显示名
+    others: ['PotPlayerMini64.exe', 'Spotify.exe'],
+  });
+  assert.deepEqual(parsed.others, ['PotPlayer', 'Spotify']);
+
+  // 自己不算「另外还有一个」——上游偶有把自己也塞进列表的情况
+  assert.deepEqual(parseNowPlaying({ app: 'Chrome', others: ['Chrome'] }).others, []);
+  // 重复、非字符串、空串都丢掉
+  assert.deepEqual(
+    parseNowPlaying({ app: 'Chrome', others: ['Spotify.exe', 'spotify.exe', 42, '', 'Spotify'] }).others,
+    ['Spotify'],
+  );
+  // 同时开一堆播放器也最多列三个，多了反而看不清
+  assert.deepEqual(
+    parseNowPlaying({ app: 'Chrome', others: ['a.exe', 'b.exe', 'c.exe', 'd.exe', 'e.exe'] }).others,
+    ['a', 'b', 'c'],
+  );
+  assert.deepEqual(parseNowPlaying({ app: 'Chrome' }).others, []);
+});
+
 test('非对象输入一律当成空快照，不抛错', () => {
   assert.deepEqual(parseNowPlaying(null), emptyNowPlaying);
   assert.deepEqual(parseNowPlaying(undefined), emptyNowPlaying);

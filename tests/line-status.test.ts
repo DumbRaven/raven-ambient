@@ -41,6 +41,18 @@ test('装驱动这一类失败要盖过「没找到播放器」', () => {
   assert.equal(lineStatusText({ ...base, cableMissing: true }), base.cableHint);
 });
 
+test('另一个播放器也在响时，说清跟的是谁、还有谁在放', () => {
+  assert.equal(
+    lineStatusText({ ...base, player: 'Chrome', level: 0.2, ducked: true, live: true, others: ['PotPlayer'] }),
+    '收到外部音乐（Chrome） · 环境音正在退让（PotPlayer 也在放）',
+  );
+  // 只有一个播放器时不能多出个空括号
+  assert.equal(
+    lineStatusText({ ...base, player: 'Chrome', level: 0.2, ducked: true, live: true, others: [] }),
+    '收到外部音乐（Chrome） · 环境音正在退让',
+  );
+});
+
 test('一条很低的底噪不算「收到声音」', () => {
   // 0.02 是判据：低于它（含 0.001 这种尾巴）不能触发「收到外部音乐」。
   assert.equal(lineStatusText({ ...base, player: 'PotPlayer', level: 0.019, live: true }), '正在跟随 PotPlayer，等待声音');

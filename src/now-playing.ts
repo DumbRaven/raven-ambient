@@ -18,10 +18,16 @@ export type NowPlaying = {
   status: string;
   playing: boolean;
   cover: string;
+  /**
+   * 另外还有谁正在放（已换成显示名）。只收真的在播的，最多 3 个。
+   * 同一秒里两个播放器都在响时，界面要说得清「跟的是谁、还有谁在响」，
+   * 否则用户只看到一个名字，会以为另一个被忽略了（2026-12-04 用户提的问题）。
+   */
+  others: string[];
 };
 
 export const emptyNowPlaying: NowPlaying = {
-  app: '', title: '', artist: '', album: '', status: 'None', playing: false, cover: '',
+  app: '', title: '', artist: '', album: '', status: 'None', playing: false, cover: '', others: [],
 };
 
 /** 播放器的显示名。认不出来的直接用可执行文件名，不编造。 */
@@ -104,6 +110,20 @@ export function parseNowPlaying(raw: unknown): NowPlaying {
   const text = (value: unknown) => (typeof value === 'string' ? value : '');
   const status = text(data.status) || 'None';
   const cover = text(data.cover);
+  const self = appLabel(text(data.app));
+  // 别人的名字在这里就换成显示名（`appLabel`），下游只管拼句子。
+  // 去重、去掉自己、去掉认不出来的空串，最多留 3 个——同时开四个播放器的
+  // 那种场面，列全了反而看不清。
+  const others: string[] = [];
+  if (Array.isArray(data.others)) {
+    for (const item of data.others) {
+      if (typeof item !== 'string') continue;
+      const label = appLabel(item);
+      if (!label || label === self || others.includes(label)) continue;
+      others.push(label);
+      if (others.length === 3) break;
+    }
+  }
   return {
     app: text(data.app),
     title: text(data.title),
@@ -114,6 +134,7 @@ export function parseNowPlaying(raw: unknown): NowPlaying {
     playing: status === 'Playing',
     // 只接受 data URL，避免把奇怪的东西塞进 img src
     cover: cover.startsWith('data:image/') ? cover : '',
+    others,
   };
 }
 

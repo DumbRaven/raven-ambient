@@ -147,6 +147,7 @@ export default function SettingsModal({ cabinet, busy, background, lineError, no
             <small>
               {lineStatusText({
                 player,
+    others: nowPlaying.others,
                 level: status.lineInput,
                 ducked: status.ducked,
                 live: status.lineLive,
