@@ -79,7 +79,8 @@
     },
     "asar": true,
     "asarUnpack": [
-      "electron/nowplaying/NowPlaying.exe"
+      "electron/nowplaying/NowPlaying.exe",
+      "electron/vendor/winloop/ApplicationLoopback.exe"
     ],
     "electronLanguages": [
       "zh-CN",

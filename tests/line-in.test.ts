@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cablePattern, findCable, isRetriable, lineInError, noCableHint, rawAudio, type InputDevice } from '../src/line-in.ts';
+import { cablePattern, findCable, isRetriable, LineIn, lineInError, noCableHint, rawAudio, type InputDevice } from '../src/line-in.ts';
 
 test('三项音频处理必须关掉，否则避让分析会被 AGC 破坏', () => {
   assert.equal(rawAudio.echoCancellation, false);
@@ -91,4 +91,17 @@ test('设备名里的空格与大小写都不影响匹配', () => {
   assert.equal(cablePattern.test('CABLE Out'), true);
   assert.equal(cablePattern.test('vb-audio virtual cable'), true);
   assert.equal(cablePattern.test('麦克风阵列'), false);
+});
+
+test('还没接上 native 时收到的重指目标要记下来，等 open() 成功后补上', async () => {
+  // 冷启动实测：now-playing 先到、open() 还在 await，App 的 retarget effect 那会儿
+  // kind 还不是 'native'，直接 return 就把目标丢了 —— 之后 app 字段不再变化，
+  // effect 也不会重跑，界面就一直是「已接上音频来源，等待声音」而电平恒 0。
+  const line = new LineIn();
+  await line.retarget('PotPlayerMini64.exe');
+  assert.equal((line as unknown as { pendingBundle: string }).pendingBundle, 'PotPlayerMini64.exe');
+  // 空目标与无效目标不该占住这个位置；重复同一个目标也不必反复重建。
+  const blank = new LineIn();
+  await blank.retarget('');
+  assert.equal((blank as unknown as { pendingBundle: string }).pendingBundle, '');
 });

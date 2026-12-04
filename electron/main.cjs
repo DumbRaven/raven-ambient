@@ -6,7 +6,9 @@ const { attachDesktopStage } = require('./desktop-stage.cjs');
 const { registerMediaScheme, attachMedia } = require('./media.cjs');
 const { attachUpdate } = require('./update.cjs');
 const { attachAudioTap } = require('./audio-tap.cjs');
-const { attachSystemAudio } = require('./system-audio-sck.cjs');
+// 平台分派：mac 走 ScreenCaptureKit，Windows 走 WASAPI process loopback。
+// 两个实现都只推电平，不把外部音乐拉进我们自己的音频图。
+const { attachSystemAudio } = require('./system-audio.cjs');
 
 if (process.env.RAVEN_DATA_DIR) app.setPath('userData', path.resolve(process.env.RAVEN_DATA_DIR));
 

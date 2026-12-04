@@ -1,7 +1,7 @@
 import { tapPlatform } from './audio-tap-bridge.ts';
 import { openSystemAudio, type TapReason } from './system-audio.ts';
 import { askMicrophone } from './mic-access.ts';
-import { sckPlatform, startSckWatch, type SckStart } from './sck-bridge.ts';
+import { nativeAudioPlatform, startNativeWatch, type NativeStart } from './system-audio-bridge.ts';
 
 /** 一个可以拿来当「外部音乐」的音频输入设备。 */
 export type InputDevice = { id: string; label: string };
@@ -27,7 +27,7 @@ export const rawAudio: MediaTrackConstraints = {
  *
  *   Windows ——「CABLE Output (VB-Audio Virtual Cable)」，A+ 版也带同样字样。
  *   macOS   ——「BlackHole 2ch」。2026-12-04 起 mac 的主路是 ScreenCaptureKit
- *              （`src/sck-bridge.ts` → `electron/system-audio-sck.cjs`），
+ *              （`src/system-audio-bridge.ts` → `electron/system-audio-sck.cjs`），
  *              不需要任何驱动，也不动系统输出设备；BlackHole 只在 SCK 拿不到
  *              （老系统、权限没开、原生模块缺失）时才用。
  *              早先那版注释说「Mac 上只能走虚拟声卡」，那是 SCK 之前的结论，
@@ -120,19 +120,29 @@ export class LineIn {
    *
    *   stream —— 拿到了 MediaStream（虚拟声卡，或者老的 Core Audio tap），
    *             声音进 WebAudio，电平由 audio.ts 的 AnalyserNode 量。
-   *   sck    —— macOS 13+ 的 ScreenCaptureKit，主进程直接推电平过来，
+   *   native —— 系统自带的按 App 抓取（mac 的 ScreenCaptureKit、Windows 的
+   *             WASAPI process loopback），主进程直接推电平过来，
    *             **没有流、也不进音频图**。这条路上 `open()` 返回 null。
    *   none   —— 没接上。
    *
    * 调用方必须按这个字段决定「接流」还是「接电平」，两者互斥。
    */
-  kind: 'stream' | 'sck' | 'none' = 'none';
-  /** SCK 那一路的退订函数（关掉或换目标时要调）。 */
-  private offSck?: () => void;
-  /** SCK 电平的去处，由 App 接到播放引擎上。 */
+  kind: 'stream' | 'native' | 'none' = 'none';
+  /** native 那一路的退订函数（关掉或换目标时要调）。 */
+  private offNative?: () => void;
+  /** native 电平的去处，由 App 接到播放引擎上。 */
   private sink?: (level: number) => void;
-  /** 当前正在抓的播放器 bundle id，用来避免同一目标反复重建。 */
+  /** 当前正在抓的播放器标识（mac 是 bundle id，Windows 是进程名/AUMID），用来避免同一目标反复重建。 */
   private bundle = '';
+  /**
+   * 还没接上 native 时收到的重指目标。
+   *
+   * 冷启动那一刻 `now-playing` 往往先到、`open()` 还在 await，App 的 retarget effect
+   * 会在这时跑一次——那会儿 kind 还不是 'native'，直接返回就把这次重指丢了，之后
+   * app 字段不再变化，effect 也不会再跑。结果就是「外部音乐模式开着、播放器也在放，
+   * 但电平一直是 0」（实测踩到）。所以先记下来，open() 成功后补一次。
+   */
+  private pendingBundle = '';
   /**
    * 上一次失败的原因，只对 mac 那条路有意义。
    *
@@ -142,32 +152,33 @@ export class LineIn {
    */
   lastReason: TapReason | null = null;
 
-  get active() { return !!this.stream || this.kind === 'sck'; }
+  get active() { return !!this.stream || this.kind === 'native'; }
 
-  /** 把 SCK 推来的电平交给播放引擎。没有接电平的那条路（流模式）调它无副作用。 */
+  /** 把 native 推来的电平交给播放引擎。没有接电平的那条路（流模式）调它无副作用。 */
   forwardTo(sink: (level: number) => void) { this.sink = sink; }
 
   /**
    * 换一个抓取目标（用户在另一个播放器里开始放歌）。
    *
-   * 只在 SCK 这条路上有意义：流模式下设备是固定的，没有「换个 App」这回事。
+   * 只在 native 这条路上有意义：流模式下设备是固定的，没有「换个 App」这回事。
    * 目标没变就直接返回，否则每来一次 now-playing 快照都要重建一路抓取，
    * 那样每次切歌都会掉一帧电平。
    */
   async retarget(bundle: string) {
-    if (this.kind !== 'sck') return;
     const next = String(bundle || '');
     if (!next || next === this.bundle) return;
-    await this.startSck(next);
+    if (this.kind !== 'native') { this.pendingBundle = next; return; }
+    this.pendingBundle = '';
+    await this.startNative(next);
   }
 
-  /** 起（或重建）SCK 那一路。失败时把 off 清掉，免得 close() 里对着旧句柄发 stop。 */
-  private async startSck(bundle: string): Promise<SckStart> {
-    this.offSck?.();
-    this.offSck = undefined;
+  /** 起（或重建）native 那一路。失败时把 off 清掉，免得 close() 里对着旧句柄发 stop。 */
+  private async startNative(bundle: string): Promise<NativeStart> {
+    this.offNative?.();
+    this.offNative = undefined;
     this.bundle = String(bundle || '');
-    const result = await startSckWatch(this.bundle, level => this.sink?.(level));
-    if (result.ok) this.offSck = result.off;
+    const result = await startNativeWatch(this.bundle, level => this.sink?.(level));
+    if (result.ok) this.offNative = result.off;
     return result;
   }
 
@@ -184,25 +195,35 @@ export class LineIn {
   async open(bundle = ''): Promise<MediaStream | null> {
     this.close();
     this.lastReason = null;
-    if (tapPlatform() === 'darwin') {
-      /**
-       * 先试 ScreenCaptureKit（macOS 13+）。它比虚拟声卡好三个档次：
-       * 不用装驱动、不改系统输出、按 App 抓而不会把自己的环境音也抓回来。
-       * 只要这条路通，`open()` 返回 null——没有流，电平由主进程推（见 src/sck-bridge.ts）。
-       *
-       * 三种失败分开处理，因为下一步动作完全不同：
-       *   denied      —— 用户拒绝了授权，只能请他点「允许」，如实抛出去
-       *   missing     —— 原生模块没用上（老系统 / 装包缺文件），落到下面的老路
-       *   unsupported —— 没有 preload（探针窗口），同样落到老路
-       */
-      if (sckPlatform()) {
-        const sck = await this.startSck(bundle);
-        if (sck.ok) { this.kind = 'sck'; this.device = '系统音频'; return null; }
-        if (sck.reason === 'denied') {
-          this.lastReason = 'denied';
-          throw new DOMException('系统拒绝了系统音频权限', 'NotAllowedError');
-        }
+    /**
+     * 先试系统自带的按 App 抓取：mac 是 ScreenCaptureKit（13+），
+     * Windows 是 WASAPI process loopback（10 2004+）。
+     * 它比虚拟声卡好三个档次：不用装驱动、不改系统输出、按 App 抓而不会把自己的
+     * 环境音也抓回来。只要这条路通，`open()` 返回 null——没有流，电平由主进程推
+     * （见 src/system-audio-bridge.ts）。
+     *
+     * 三种失败分开处理，因为下一步动作完全不同：
+     *   denied      —— 用户拒绝了授权，只能请他点「允许」，如实抛出去
+     *   missing     —— 原生模块没用上（老系统 / 装包缺文件），落到下面的老路
+     *   unsupported —— 没有 preload（探针窗口），同样落到老路
+     */
+    if (nativeAudioPlatform()) {
+      const native = await this.startNative(bundle);
+      if (native.ok) {
+        this.kind = 'native';
+        this.device = '系统音频';
+        // 冷启动时 now-playing 比 open() 先到，那次重指存在 pendingBundle 里，这里补上。
+        const late = this.pendingBundle;
+        this.pendingBundle = '';
+        if (late && late !== this.bundle) await this.startNative(late);
+        return null;
       }
+      if (native.reason === 'denied') {
+        this.lastReason = 'denied';
+        throw new DOMException('系统拒绝了系统音频权限', 'NotAllowedError');
+      }
+    }
+    if (tapPlatform() === 'darwin') {
       // macOS 上先试虚拟声卡（BlackHole）。系统音频直抓（Core Audio tap）需要
       // 「系统音频录制」授权，而那条授权在 macOS 27 上既不出弹窗、也写不进 TCC 库，
       // 只有从已获授权的终端启动才拿得到数据（详见 docs/macOS-实测记录.md）。
@@ -254,6 +275,12 @@ export class LineIn {
     for (const track of this.stream?.getTracks() ?? []) track.stop();
     this.stream = undefined;
     this.device = '';
+    // native 那条路没有流，关的时候要退订并停主进程的抓取，否则它会一直推电平。
+    this.offNative?.();
+    this.offNative = undefined;
+    this.kind = 'none';
+    this.bundle = '';
+    this.pendingBundle = '';
   }
 }
 

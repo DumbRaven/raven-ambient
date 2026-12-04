@@ -504,7 +504,7 @@ export default function App() {
     change({ lineMode: true });
     try {
       const stream = await line.current.open(nowPlaying.app);
-      if (line.current.kind === 'sck') {
+      if (line.current.kind === 'native') {
         /**
          * 这条路没有流：声音由播放器直接放给扬声器，我们只借它的电平。
          * 所以接的是「外部电平」而不是「外部流」，播放卡上的波形也走这一份。
@@ -645,7 +645,7 @@ export default function App() {
           try {
             const stream = await line.current.open(nowPlaying.app);
             if (!active) { for (const track of stream?.getTracks() ?? []) track.stop(); return; }
-            if (line.current.kind === 'sck') {
+            if (line.current.kind === 'native') {
               player.current?.attachExternalLevel();
               line.current.forwardTo(level => player.current?.setExternalLevel(level));
             } else if (stream) {
