@@ -47,7 +47,6 @@
       "dist/**/*",
       "electron/**/*",
       "build/raven-logo.png",
-      "node_modules/screencapturekit-audio-capture/**/*",
       "package.json",
       "!electron/nowplaying/NowPlaying.cs"
     ],
@@ -57,6 +56,22 @@
         "to": "raven-logo.png"
       }
     ],
+    "mac": {
+      "extraResources": [
+        {
+          "from": "node_modules/screencapturekit-audio-capture",
+          "to": "sck/node_modules/screencapturekit-audio-capture"
+        },
+        {
+          "from": "node_modules/node-gyp-build",
+          "to": "sck/node_modules/node-gyp-build"
+        },
+        {
+          "from": "node_modules/ws",
+          "to": "sck/node_modules/ws"
+        }
+      ]
+    },
     "win": {
       "target": "dir",
       "icon": "build/icon.ico",
@@ -64,8 +79,7 @@
     },
     "asar": true,
     "asarUnpack": [
-      "electron/nowplaying/NowPlaying.exe",
-      "node_modules/screencapturekit-audio-capture/**/*.node"
+      "electron/nowplaying/NowPlaying.exe"
     ],
     "electronLanguages": [
       "zh-CN",

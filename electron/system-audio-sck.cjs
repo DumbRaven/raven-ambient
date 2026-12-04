@@ -19,6 +19,8 @@
  * 外部音乐本来就由别的 App 放给扬声器，我们只是旁路测一下它有多响。
  */
 
+const path = require('node:path');
+
 /** 多久没收到音频块就判为静音。SCK 静音时零块，留 1.5 秒是给播放器切歌的空档。 */
 const SILENCE_MS = 1500;
 
@@ -83,13 +85,25 @@ function pickAudioApp(apps, bundle) {
  * 顶层不能 require：Windows 上这个包根本不安装（package.json 里 `"os": ["darwin"]`，
  * 我们放在 optionalDependencies），顶层 require 会让主进程在 Windows 上直接崩，
  * 而那台机器连这个功能都不需要。
+ *
+ * 打包之后的路径要单独试：这个模块**不在 asar 里**。electron-builder 只会把
+ * production dependencies 里实际用到的收进 asar，而这个包是整棵拷到
+ * `Resources/sck/node_modules/`（见 package.json 的 build.mac.extraResources）——
+ * 原生 .node 放 asar 里也加载不了。所以先按绝对路径试，再退回普通解析（开发态）。
  */
 function loadAddon() {
-  try {
-    return { mod: require('screencapturekit-audio-capture') };
-  } catch (error) {
-    return { error };
+  const tries = [];
+  if (process.resourcesPath) tries.push(path.join(process.resourcesPath, 'sck', 'node_modules', 'screencapturekit-audio-capture'));
+  tries.push('screencapturekit-audio-capture');
+  let last = null;
+  for (const id of tries) {
+    try {
+      return { mod: require(id) };
+    } catch (error) {
+      last = error;
+    }
   }
+  return { error: last };
 }
 
 /** 权限类错误和「程序坏了」要说两句不同的话，下一步动作也完全不同。 */
