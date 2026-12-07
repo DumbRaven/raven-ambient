@@ -695,9 +695,18 @@
   letter-spacing: 0.10em;
   white-space: nowrap;
   z-index: 7;
-  left: 87.43%;
+  /* 署名胶囊贴右下角、只把左侧做成圆角——这是参考图里的样子，右边是被画布
+     直接切掉的「出血边」，所以宽度不能写死。
+
+     2026-12-07 之前这里是 `left: 87.43%` + 右内边距 0：靠左边界定位、右边贴着
+     画布边。那样只有在**回退到 Georgia** 时才刚好装得下——真装上 Playfair
+     Display 之后（它的字身比 Georgia 宽）两行各被切掉 4~6px，实机上看到的是
+     「Produced B」「DumbRave」。改成「右边贴边 + 宽度跟随内容 + 左右等内边距」：
+     出血边的观感不变（还是贴着右边、左侧圆角），但字一定装得下。 */
+  left: auto;
+  width: max-content;
   top: 82.46%;
-  padding: 0.85cqw 0 1.04cqw 1.36cqw;
+  padding: 0.85cqw 1.36cqw 1.04cqw 1.36cqw;
   text-align: left;
   border-radius: 2.6cqw 0 0 2.6cqw;
   background: #ffffff42;
