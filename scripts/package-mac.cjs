@@ -11,6 +11,38 @@ fs.mkdirSync(stageRoot, { recursive: true });
 const ARCH = 'arm64';
 const outDir = path.join(root, 'release', `mac-${ARCH}`);
 
+/**
+ * ditto 打出的 zip 写中文文件名时不设 UTF-8 通用标志位（0x800）。
+ * macOS 解压没事，但 Windows 的 zip 查看器会读成乱码（`使用说明.html`）。
+ * 这里直接给中央目录和本地文件头补上这个标志位。
+ */
+function markUtf8NameFlags(zipPath) {
+  const buf = fs.readFileSync(zipPath);
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 0xffff); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('找不到 ZIP 目录结尾');
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  let changed = 0;
+  for (let i = 0; i < count; i++) {
+    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('ZIP 中央目录损坏');
+    const n = buf.readUInt16LE(p + 28), e = buf.readUInt16LE(p + 30), c = buf.readUInt16LE(p + 32);
+    const name = buf.subarray(p + 46, p + 46 + n).toString('utf8');
+    if (/[^\x00-\x7f]/.test(name) && !name.includes('\ufffd')) {
+      buf.writeUInt16LE(buf.readUInt16LE(p + 8) | 0x800, p + 8);
+      const off = buf.readUInt32LE(p + 42);
+      if (buf.readUInt32LE(off) !== 0x04034b50) throw new Error('ZIP 本地文件头损坏');
+      buf.writeUInt16LE(buf.readUInt16LE(off + 6) | 0x800, off + 6);
+      changed++;
+    }
+    p += 46 + n + e + c;
+  }
+  if (changed) fs.writeFileSync(zipPath, buf);
+  return changed;
+}
+
 const vendor = path.join(root, 'build/vendor/media-control');
 const bottle = path.join(vendor, 'media-control-0.9.1.arm64_sequoia.bottle.tar.gz');
 const digest = createHash('sha256').update(fs.readFileSync(bottle)).digest('hex');
@@ -171,6 +203,7 @@ if (process.env.MAC_ZIP === '1') {
       filter: source => path.basename(source) !== '06-settings.png',
     });
     execFileSync('/usr/bin/ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', shareRoot, temp], { stdio: 'inherit' });
+    markUtf8NameFlags(temp);
     execFileSync('/usr/bin/ditto', ['-x', '-k', temp, extracted], { stdio: 'inherit' });
     const extractedRoot = path.join(extracted, 'Raven Ambient');
     checkApp(path.join(extractedRoot, 'Raven Ambient.app'));
