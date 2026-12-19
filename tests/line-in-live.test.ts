@@ -45,3 +45,23 @@ test('换一条新流之后，旧流自己结束不会把新流掐掉', async t 
   second.unplug();
   assert.equal(status.lineLive, false);
 });
+
+test('原生电平超过 1.8 秒没有新样本时自动归零，停止后丢弃迟到的帧', t => {
+  installAudio(t);
+  let wall = 1000;
+  t.mock.method(performance, 'now', () => wall);
+  const engine = new AmbientEngine();
+  t.after(() => engine.dispose());
+  engine.attachExternalLevel();
+  engine.setExternalLevel(0.03);
+  t.mock.timers.tick(100);
+  assert.equal(engine.liveLevel, 0.03);
+  wall += 1900;
+  t.mock.timers.tick(100);
+  assert.equal(engine.liveLevel, 0);
+  engine.detachExternalLevel();
+  engine.setExternalLevel(0.9);
+  engine.attachExternalLevel();
+  t.mock.timers.tick(100);
+  assert.equal(engine.liveLevel, 0);
+});

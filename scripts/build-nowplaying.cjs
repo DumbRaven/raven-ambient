@@ -2,9 +2,7 @@
 // csc 4 对 WinRT 支持不完整（IAsyncOperation 没有 GetAwaiter），所以源码里全是手写回调，不依赖扩展方法。
 //
 // **这个脚本只在 Windows 上有意义**。macOS 那边的外部音乐走 media-control
-// （见 electron/now-playing-mac.cjs），不需要本机编译任何东西。但打包流程是
-// 同一条命令，所以这里在非 Windows 上直接放行——否则 mac 上跑打包会在第一步
-// 就报「找不到 csc.exe」而中断。
+// （见 electron/now-playing-mac.cjs），音频输出查询由 package-mac.cjs 调用 clang 编译。
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -33,7 +31,11 @@ const refs = [
   runtime,
 ].filter((p) => fs.existsSync(p));
 
-const args = ['/nologo', '/target:exe', `/out:${out}`, ...refs.map((p) => `/r:${p}`), path.join(here, 'NowPlaying.cs')];
+const args = [
+  '/nologo', '/target:exe', '/codepage:65001', `/out:${out}`,
+  ...refs.map((p) => `/r:${p}`),
+  path.join(here, 'NowPlaying.cs'), path.join(here, 'SessionVolume.cs'),
+];
 
 try {
   execFileSync(csc, args, { stdio: 'inherit' });

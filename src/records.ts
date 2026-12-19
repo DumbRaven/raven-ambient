@@ -65,7 +65,7 @@ export type Cabinet = {
   transition: TrackTransition;
   /** 外部音乐模式：音乐交给别的播放器，本程序只留环境音。 */
   lineMode: boolean;
-  /** 外部音乐的音量（0–100），单独一条，和本地音乐互不影响。 */
+  /** 兼容输入的回放微调（0–100）。原生应用音量由各自播放器管理。 */
   lineVolume: number;
   /** 被单独按了暂停的环境音（记录 id）。不在这里面的照常流动。 */
   muted: string[];
@@ -241,7 +241,7 @@ function shufflePick(queue: string[], current: string | undefined, random: () =>
 export function cabinetMix(cabinet: Cabinet): Mix {
   return {
     master: cabinet.master, musicVolume: cabinet.musicVolume, ducking: true,
-    // 外部音乐有自己的音量：用户要能把它调小，才听得清环境音是不是在避让。
+    // 旧存档的 lineVolume 只交给接入 Web Audio 的兼容输入。
     lineVolume: cabinet.lineVolume,
     tracks: cabinet.records.filter(r => r.category === 'ambient' && cabinet.ambience.includes(r.id)).map(r => ({
       id: r.assetId, name: r.name, detail: r.description, kind: 'file', volume: r.volume, pan: r.pan, warmth: r.warmth,

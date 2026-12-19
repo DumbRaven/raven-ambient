@@ -1,16 +1,5 @@
-// 外部音乐信息：常驻一个只读小程序，把「别的播放器在放什么」推给渲染进程。
-//
-// 页面是 sandbox: true + 无 preload，里面没有 ipcRenderer，也不允许改这个安全设置。
-// 但主进程可以主动在页面里执行代码，所以约定是这样：
-//   页面把 'start' / 'stop' / 'ping' / 动作（toggle、next、prev）压进 outbox 数组
-//   主进程每 400ms 去读它；想要推送，页面把 window.__ravenNowPlaying 挂上。
-// 也就是说页面永远是被动的一方，不依赖任何 Node 能力。
-//
-// 两个平台的后端是 **两个文件**，协议相同：
-//   Windows：NowPlaying.exe（C#，读系统媒体会话 SMTC），本文件直接 spawn 它
-//   macOS  ：media-control（brew 装的 perl CLI，绕过 MediaRemote 的 bundle id 限制），
-//            平台差异全收在 now-playing-mac.cjs 里
-// 本文件只做调度：谁提供数据、数据怎么送到页面。判断依据见下面的 backend()。
+// 正常启动走 preload IPC，未安装 preload 的探针保留 outbox 轮询。
+// Windows 调度内置 SMTC 辅助程序，Mac 由 now-playing-mac.cjs 选择内置或系统工具。
 const { spawn } = require('node:child_process');
 const { ipcMain } = require('electron');
 const fs = require('node:fs');
@@ -37,13 +26,12 @@ function exePath() {
   return candidates.find((file) => file && fs.existsSync(file)) || '';
 }
 
-// macOS 没有 exe 可找——数据源是用户自己 brew 装的 media-control，
-// 位置由 now-playing-mac.cjs 的 TOOL_CANDIDATES 负责（GUI 启动拿不到终端 PATH）。
 const IS_MAC = process.platform === 'darwin';
 
 class NowPlayingBridge {
   constructor() {
     this.child = null;
+    this.retry = null;
     this.buffer = '';
     this.target = null;
     // 最后一次推给页面的快照。页面切走再切回来时发 'ping'，直接把这份重发一遍，
@@ -96,17 +84,16 @@ class NowPlayingBridge {
 
   start(webContents) {
     this.target = webContents;
-    // macOS：交给自己那个后端。它内部管长驻进程与去重，
-    // 拿不到数据源（没装 media-control）时返回 false，这里就当成「没有外部音乐」。
+    const unavailable = { ...EMPTY, metadataError: 'unavailable' };
     if (IS_MAC) {
       if (!this.mac) this.mac = new (require('./now-playing-mac.cjs').MacBackend)();
       const ok = this.mac.start((payload) => this.handle(this.target, payload));
-      if (!ok) this.handle(webContents, EMPTY);
+      if (!ok) this.handle(webContents, unavailable);
       return ok;
     }
     if (this.child) return true;
     const exe = exePath();
-    if (!exe) { this.handle(webContents, EMPTY); return false; }
+    if (!exe) { this.handle(webContents, unavailable); return false; }
     try {
       // `--parent <pid>` 让子进程自己也能判断父进程还在不在。
       // 光靠 stdin 断掉不够：万一句柄被别的子进程继承，管道就不会断，
@@ -114,14 +101,27 @@ class NowPlayingBridge {
       this.child = spawn(exe, ['--watch', '--parent', String(process.pid)], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     } catch {
       this.child = null;
-      this.handle(webContents, EMPTY);
+      this.handle(webContents, unavailable);
       return false;
     }
-    this.child.stdout.setEncoding('utf8');
-    this.child.stdout.on('data', (chunk) => this.consume(chunk));
-    // 子进程挂了就安静地当成「没有外部音乐」，不影响主程序
-    this.child.on('error', () => this.stop());
-    this.child.on('exit', () => { this.child = null; });
+    const child = this.child;
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => { if (this.child === child) this.consume(chunk); });
+    child.stderr.resume();
+    child.stdin.on('error', () => {});
+    const disconnected = () => {
+      if (this.child !== child) return;
+      this.child = null;
+      this.buffer = '';
+      this.handle(this.target, unavailable);
+      this.retry = setTimeout(() => {
+        this.retry = null;
+        if (this.target && !this.target.isDestroyed()) this.start(this.target);
+      }, 3000);
+      this.retry.unref?.();
+    };
+    child.once('error', disconnected);
+    child.once('exit', disconnected);
     return true;
   }
 
@@ -156,6 +156,10 @@ class NowPlayingBridge {
   }
 
   stop() {
+    clearTimeout(this.retry);
+    this.retry = null;
+    this.target = null;
+    this.last = EMPTY;
     // macOS 的后端自己有进程要收，交回给它；下面那套 child/buffer 只有 Windows 用。
     if (this.mac) {
       try { this.mac.stop(); } catch { /* 已经退了 */ }

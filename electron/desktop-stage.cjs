@@ -10,13 +10,13 @@
  * 换算坐标、sendInputEvent 注入回去（几千行，还要管多屏 / DPI / 全屏）。
  * 用户要的是「能看能点」，所以走这一版：一个普通但退到后面去的窗口。
  *
- * 数据怎么走：和 focus-mini.cjs 同一套——两个渲染进程之间没有 IPC，
- * 主进程定时从主窗口取快照推给桌面窗，再把桌面窗攒下的点击转回主窗口。
+ * 主窗口通过 IPC 推快照，桌面窗订阅就绪后由主进程补发最新一份。
+ * 两个窗口的 preload 能力彼此独立，探针只给其中一边装 preload 也能工作。
  */
 const { BrowserWindow, screen, ipcMain } = require('electron');
 const path = require('node:path');
 
-/** 多久搬一次。200ms 跟 focus-mini 一致：拖动叠加元素时足够跟手，又不至于把 CPU 喂饱。 */
+/** 任一端缺少 preload 时的兼容轮询间隔。 */
 const POLL = 200;
 
 /**
@@ -36,8 +36,9 @@ class DesktopStage {
     this.timer = undefined;
     /** 上一份推过去的快照，用来跳过没变化的重绘。 */
     this.lastPushed = '';
-    /** 桌面窗有没有用 preload 发过动作。详见 tick() 的注释。 */
-    this.viaIpc = false;
+    /** 主窗口通过 IPC 发来的最后一份。桌面窗收回期间仍然要更新。 */
+    this.snapshot = null;
+    this.desktopReady = false;
   }
 
   attach(host) {
@@ -116,32 +117,40 @@ class DesktopStage {
       },
     });
 
-    this.win.setMenuBarVisibility(false);
+    const win = this.win;
+    win.setMenuBarVisibility(false);
     // 和主窗口一致的两道拦截。这两个子窗口加载的也是本地文件、
     // 也没有任何外部链接，但「现在没有入口」和「以后有人加一个」是两回事：
     // 主窗口早就拦了，这里漏着只是当初没想到（三个窗口建在不同文件里）。
-    this.win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    this.win.webContents.on('will-navigate', (event) => event.preventDefault());
-    this.win.loadFile(path.join(__dirname, '../dist/desktop.html'));
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (event) => event.preventDefault());
+    win.webContents.on('did-start-loading', () => {
+      if (win !== this.win) return;
+      this.desktopReady = false;
+      this.lastPushed = '';
+      this.start();
+    });
     // showInactive：亮出来但不抢焦点。用户点「放到桌面」之后焦点还在主窗口上，
     // 接着还能在主窗口里继续操作。
-    this.win.once('ready-to-show', () => {
-      if (this.win && !this.win.isDestroyed()) this.win.showInactive();
+    win.once('ready-to-show', () => {
+      if (win === this.win && !win.isDestroyed()) win.showInactive();
     });
-    this.win.on('closed', () => {
+    win.on('closed', () => {
+      if (win !== this.win) return;
       this.win = null;
+      this.desktopReady = false;
       this.lastPushed = '';
       // 窗口没了就把轮询停掉。tick 本身会早退，但那样定时器还会每 200ms
       // 醒一次空转——用户关掉桌面画面之后，这台机器不该再为它费电。
       // 下次 show() 会走 create()，那里的 start() 会把定时器重新装上。
       this.stop();
-      // 窗口关掉就告诉主窗口一声，让那个按钮回到「未按下」的状态。
-      if (this.viaIpc) {
-        const host = this.host;
-        if (host && !host.isDestroyed()) host.webContents.send('stage:closed');
-      } else {
-        this.toHost('window.__ravenStageClosed && window.__ravenStageClosed()');
-      }
+      // 关窗前可能没有点过桌面上的任何组件，送达方式只取决于主窗口。
+      if (!this.host || this.host.isDestroyed()) return;
+      if (this.snapshot) this.host.webContents.send('stage:closed');
+      else void this.toHost('window.__ravenStageClosed && window.__ravenStageClosed()');
+    });
+    win.loadFile(path.join(__dirname, '../dist/desktop.html')).catch(() => {
+      if (win === this.win && !win.isDestroyed()) win.close();
     });
     this.start();
   }
@@ -167,21 +176,26 @@ class DesktopStage {
     }
   }
 
-  /**
-   * 主窗口通过 preload 推来的放映快照。
-   *
-   * 走这条就不必每 200ms 去主窗口问一次「现在放的是什么」——
-   * 那条路每轮都要过一遍沙箱边界、把快照序列化过来。
-   * 只在有桌面窗时才转发，窗口没开就没有收件人。
-   */
+  /** 开窗与加载中都只保留最后一份，避免静态时钟等到下次改动才出现。 */
   acceptSnapshot(snapshot) {
-    const win = this.win;
-    if (!win || win.isDestroyed() || win.webContents.isLoading()) return;
     if (!snapshot || typeof snapshot !== 'object') return;
+    this.snapshot = snapshot;
+    if (this.desktopReady) this.paint(snapshot);
+  }
+
+  ready() {
+    this.desktopReady = true;
+    this.lastPushed = '';
+    if (this.snapshot) this.paint(this.snapshot);
+  }
+
+  paint(snapshot) {
+    if (!this.open) return;
+    if (this.snapshot) this.stop(); // 两端都走 IPC，停止兼容轮询。
     const stamp = JSON.stringify(snapshot);
     if (stamp === this.lastPushed) return;
+    this.win.webContents.send('stage:paint', snapshot);
     this.lastPushed = stamp;
-    win.webContents.send('stage:paint', snapshot);
   }
 
   async tick() {
@@ -190,35 +204,25 @@ class DesktopStage {
     if (!host || host.isDestroyed()) return;
     if (!win || win.isDestroyed() || win.webContents.isLoading()) return;
 
-    // 1) 桌面窗上按下的东西 → 主窗口
-    //
-    // 走 IPC 时这条在 acceptCommand 里已经即时转过去了，不必再轮询。
-    if (!this.viaIpc) {
-      try {
+    try {
+      if (!this.desktopReady) {
         const actions = await win.webContents.executeJavaScript('window.__ravenDesktopDrain ? window.__ravenDesktopDrain() : []');
         for (const action of Array.isArray(actions) ? actions : []) {
-          await this.toHost('window.__ravenStageCommand ? window.__ravenStageCommand(' + JSON.stringify(action) + ') : null');
+          if (win !== this.win || host !== this.host) return;
+          await this.acceptCommand(action);
         }
-      } catch { /* 桌面窗正在加载或已关，下一轮再说 */ }
-    }
-
-    // 2) 主窗口的状态 → 桌面窗
-    //
-    // 主窗口用 preload 推快照时（acceptSnapshot），这里就没什么可问的了：
-    // 快照已经在变的那一刻送过来了，轮询只会重复读同一份。
-    if (this.viaIpc) return;
-    try {
-      const snapshot = await this.toHost('window.__ravenStageSnapshot || null');
-      if (!snapshot) return;
-      // 快照变了才推。每 200ms 重画一次整块舞台会白白触发 React 重渲染，
-      // 而且视频元素会被反复 diff；实际内容一秒里往往只变一两次（番茄钟读数、进度）。
+      }
+      const snapshot = this.snapshot ?? await this.toHost('window.__ravenStageSnapshot || null');
+      if (!snapshot || win !== this.win || host !== this.host) return;
+      if (this.desktopReady) return this.paint(snapshot);
       const stamp = JSON.stringify(snapshot);
       if (stamp === this.lastPushed) return;
-      this.lastPushed = stamp;
-      await win.webContents.executeJavaScript(
-        'window.__ravenDesktopPaint ? window.__ravenDesktopPaint(' + stamp + ') : null',
+      // 老页面也可能刚加载好，还没注册回调。真正送达后再去重。
+      const painted = await win.webContents.executeJavaScript(
+        'window.__ravenDesktopPaint && (window.__ravenDesktopPaint(' + stamp + '), true)',
       );
-    } catch { /* 同上 */ }
+      if (painted && win === this.win && !this.desktopReady) this.lastPushed = stamp;
+    } catch { /* 窗口正在加载或关闭，下一轮再试 */ }
   }
 
   /**
@@ -227,22 +231,32 @@ class DesktopStage {
    * 不等下一轮 tick：一次点击要走 200ms 轮询才能到主窗口，用户
    * 会觉得切歌键「按下去慢半拍」。
    */
-  acceptCommand(event, command) {
-    this.viaIpc = true;
+  acceptCommand(command) {
     const host = this.host;
     if (!host || host.isDestroyed()) return;
+    if (!this.snapshot) {
+      return this.toHost('window.__ravenStageCommand && window.__ravenStageCommand(' + JSON.stringify(command) + ')');
+    }
     // 用 `stage:press` 而不是桌面窗发来的那个 `stage:command`：
     // preload 的收发两份白名单互不相交，主窗口要收这条就必须换一个名字，
     // 否则会被白名单拦掉（见 preload.cjs 里 RECEIVE 上方的 ⚠）。
     host.webContents.send('stage:press', command);
   }
 
-  destroy() {
+  // 刷新主页面后仍是同一扇主窗。旧页面的快照和子窗不能留给新页面。
+  reset() {
     this.stop();
+    this.snapshot = null;
+    this.desktopReady = false;
     this.lastPushed = '';
-    if (this.win && !this.win.isDestroyed()) this.win.destroy();
+    const win = this.win;
     this.win = null;
+    if (win && !win.isDestroyed()) win.destroy();
+  }
+
+  destroy() {
     this.host = null;
+    this.reset();
   }
 }
 
@@ -265,11 +279,15 @@ const stage = new DesktopStage();
 // ipcMain 是 undefined。真正的做法只有一种：注册留在模块级、在没有 electron 时跳过。
 // 绝不能为了绕过它把注册塞回 attachDesktopStage —— 那正是下面注释在防的重复注册。
 if (ipcMain) {
+  ipcMain.on('stage:ready', event => {
+    if (stage.open && event.sender === stage.win.webContents) stage.ready();
+  });
+
   ipcMain.on('stage:command', (event, command) => {
     const win = stage.win;
     if (!win || win.isDestroyed() || event.sender !== win.webContents) return;
     if (!command || typeof command !== 'object') return;
-    stage.acceptCommand(event, command);
+    stage.acceptCommand(command);
   });
 
   ipcMain.on('stage:snapshot', (event, snapshot) => {
@@ -279,19 +297,10 @@ if (ipcMain) {
   });
 }
 
-/**
- * 主窗口通过 preload 推来的放映快照。
- *
- * 只认主窗口发的：桌面窗自己不会往这条通道写，但要是将来写了，
- * 不该被当成「主窗口的新状态」再推回给自己。
- *
- * 同上，模块级注册一次（见上面那个 if 块里的 `stage:snapshot`）。
- */
-
 function attachDesktopStage(host) {
   stage.attach(host);
   // 这个监听是窗口级的（只对当前这个主窗口有意义），所以留在函数里。
-  host.on('closed', () => stage.destroy());
+  host.on('closed', () => { if (host === stage.host) stage.destroy(); });
   return stage;
 }
 

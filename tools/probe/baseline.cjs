@@ -605,18 +605,24 @@ guard(async () => {
     // 收藏与编辑带表单和封面网格；说明是纯排版。
     const modals = [
       ['modal-settings', '.header-actions button[aria-label="空间设置"]'],
-      ['modal-import', '.shelf-label ~ * .add-to-shelf'],
+      ['modal-import', '.cabinet .add-to-shelf'],
       ['modal-guide', '.header-actions button[aria-label="使用说明"]'],
     ];
     for (const [name, opener] of modals) {
       try {
-        await probe.run(`(() => {
+        // 上一轮停在相集，收藏与编辑的入口只会在唱片柜挂载。
+        if (name === 'modal-import') {
+          await probe.run(switchView('唱片柜'));
+          await wait(1100);
+        }
+        const clicked = await probe.run(`(() => {
           const node = document.querySelector(${JSON.stringify(opener)});
           if (!node) return 0;
           node.click();
           return 1;
         })()`);
         await wait(700);
+        if (!clicked || !await probe.run('!!document.querySelector("dialog[open]")')) throw new Error('未打开 ' + name);
         await probe.run(FREEZE_DATES);
         await grab(size.id, name);
         await probe.run(`(() => {
@@ -643,6 +649,7 @@ guard(async () => {
       })()`);
       await wait(700);
       await probe.run(FREEZE_DATES);
+      if (!await probe.run('!!document.querySelector("dialog[open] form textarea")')) throw new Error('未打开编辑面板');
       await grab(size.id, 'modal-edit');
       await probe.run(`(() => {
         document.querySelector('.modal-close')?.click();

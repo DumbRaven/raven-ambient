@@ -1,12 +1,4 @@
-// 票根的「撕」——只算数，不碰 DOM。
-//
-// 单独抽出来是为了能测：拖多少算撕开、撕裂点走到哪、飞行落点怎么算，
-// 这些都不需要真的渲染一遍才知道对不对。
-//
-// 用户 m14144 定的交互：「点击，票根浮起放大，用户手撕划线部分，
-// 右侧文字部分化为灰烬消失，左侧电影票飘进放映区域」。
-// 最后半句已被用户 m01142 推翻：「我感觉票根是右侧都撕掉吧」——不是化成灰，
-// 是整条票根被撕下来。2026-11-16 那一轮把这套灰烬与斜折痕全拆了。
+// 票根整条跟手往下，沿齿孔松开。松手确认后，画面再贴进当前版式的放映框。
 
 /**
  * 画面占整张票的宽度比例。
@@ -16,19 +8,7 @@
  */
 export const SHOT_SHARE = 0.709;
 
-/**
- * 票根的比例。
- *
- * 参考图那张整票是 1098×562 ≈ 1.95:1，画面块本身 779×562 ≈ 1.39:1。
- * （562 是逐像素量出来的：x=300 列票顶 y=1029、票底 y=1591；早先记的 526
- * 量在了尾部圆角里侧，把票量薄了一圈。）
- *
- * 用户 m14515：「至少应该按 16：9 把画面展示全了」——16:9 的素材放进
- * 1.39:1 的框里靠 contain 完整显示，上下留一条纸色边（像裱在相册页上），
- * 不裁画面。所以 CSS 里 `.ticket` 的 `aspect-ratio` 取 1098 / 562。
- *
- * 这两个数只是给测试与文档一个参照，布局不读它们——否则改画面比例要同步改三处。
- */
+/** 早期参考票比例，仅用于素材比对。实际票面由 gallery.css 控制。 */
 export const TICKET_ASPECT = 1098 / 562;
 
 /**
@@ -51,9 +31,14 @@ export function tearProgress(dy: number, panelHeight: number): number {
   return Math.min(1, dy / panelHeight);
 }
 
+/** 缝从上往下松开；到确认距离时刚好松到最后一孔，票根仍然跟手。 */
+export function seamProgress(dy: number, panelHeight: number): number {
+  return tearProgress(dy, panelHeight * TEAR_TRIGGER);
+}
+
 /** 松手时是否算撕开。 */
 export function shouldTear(dy: number, panelHeight: number): boolean {
-  return tearProgress(dy, panelHeight) >= TEAR_TRIGGER;
+  return seamProgress(dy, panelHeight) === 1;
 }
 
 /**
@@ -74,27 +59,28 @@ export function tearDrop(dy: number): number {
   return Number.isFinite(dy) && dy > 0 ? dy : 0;
 }
 
-/**
- * 把一块矩形从起点搬到终点要的 transform。用来把画面「飘」进放映台。
- *
- * **用左上角差，不是中心点差**。CSS 那边是 `transform-origin: 0 0` +
- * `translate(...) scale(...)`，缩放绕左上角做，所以左上角只受 translate 影响：
- * `落点左上 = 起点左上 + (dx, dy)`。第一版写的中心点差，缩放一乘就把
- * 偏移放大了——实测拼贴的落点偏左 137px（用户 m14515 第 2 条报的「位置是错的」）。
- */
-export function flightOf(
-  from: { x: number; y: number; w: number; h: number },
-  to: { x: number; y: number; w: number; h: number },
-): { dx: number; dy: number; scale: number } {
-  const scale = from.w > 0 ? to.w / from.w : 1;
-  return {
-    dx: to.x - from.x,
-    dy: to.y - from.y,
-    scale,
-  };
+/** 票根上沿要走到视口下方。手速用 px/ms，停住再松手时消掉之前的惯性。 */
+export function slideOf(drop: number, top: number, viewportHeight: number, velocity: number, pause: number) {
+  const end = Math.max(drop, viewportHeight - top + 24);
+  const remaining = end - drop;
+  const speed = Math.min(3, tearDrop(velocity)) * Math.max(0, 1 - tearDrop(pause) / 90);
+  const duration = Math.round(Math.min(240, Math.max(100, 116 + remaining * 0.22 - speed * 22)));
+  // 贝塞尔曲线的初速度 = (y1 / x1) × 剩余路程 / 时长。尾程很短时限制斜率。
+  const y1 = Math.min(0.46, 0.32 * speed * duration / Math.max(1, remaining));
+  return { end, duration, easing: `cubic-bezier(0.32, ${y1}, 0.68, 0.54)` };
 }
 
 export type FlightRect = { x: number; y: number; w: number; h: number };
+
+/** 左上角只受平移影响。分别调整框的宽高，让里面的媒体按 object-fit: cover 等比取景。 */
+export function flightOf(from: FlightRect, to: FlightRect) {
+  return {
+    dx: to.x - from.x,
+    dy: to.y - from.y,
+    scale: from.w > 0 ? to.w / from.w : 1,
+    scaleY: from.h > 0 ? to.h / from.h : 1,
+  };
+}
 
 /**
  * 每种版式里，「画面」落在哪个块上。

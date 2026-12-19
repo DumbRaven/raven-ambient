@@ -18,6 +18,11 @@ registerMediaScheme();
 
 /** 主窗口。小组件是独立窗口，所有「找窗口」的地方都得认准这个。 */
 let mainWindow = null;
+let releasePlayback = () => {};
+
+function isMainWindow(sender) {
+  return !!mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents;
+}
 
 // 窗口与任务栏图标。打包后图标在 resources 里，开发时直接用 build 目录。
 function appIcon() {
@@ -66,9 +71,23 @@ function createWindow() {
   setTimeout(() => { if (!win.isDestroyed() && !win.isVisible()) win.show(); }, 5000);
   win.loadFile(path.join(__dirname, '../dist/index.html'));
   mainWindow = win;
-  win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
+  // macOS 关窗后应用留在 Dock，页面销毁也不保证执行 React 的卸载回调。
+  const stage = attachDesktopStage(win);
+  const release = () => {
+    if (mainWindow !== win) return;
+    releasePlayback();
+    stage.reset();
+  };
+  win.webContents.on('render-process-gone', release);
+  win.webContents.on('destroyed', release);
+  win.webContents.on('did-start-navigation', ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) release();
+  });
+  win.on('closed', () => {
+    release();
+    if (mainWindow === win) mainWindow = null;
+  });
   attachFocusMini(win);
-  attachDesktopStage(win);
   return win;
 }
 
@@ -92,35 +111,12 @@ app.on('second-instance', () => {
 });
 app.whenReady().then(() => {
   const nowPlaying = attachNowPlaying();
-  // 退出时把 NowPlaying.exe 收掉。
-  //
-  // 没有这一步的时候，那个 exe 是独立进程、自己也没有退出条件，
-  // 用户关了软件它还在每 0.7 秒转一圈，直到注销或手动去任务管理器结束。
-  // `will-quit` 是 Electron 唯一保证「退出流程已经启动、窗口可能还在」的时机；
-  // 放在 `window-all-closed` 里不行——那里主窗口已经没了，而 quit 还可能被别的
-  // 监听取消（比如有未保存状态时）。
-  //
-  // 这里只做同步的 kill：`will-quit` 不 await 异步工作，写成异步也来不及。
-  // 子进程侧另有 stdin 断开兜底，所以就算这里没跑到（比如进程被强杀），
-  // exe 也会自己退。
-  app.on('will-quit', () => { try { nowPlaying.stop(); } catch { /* 已经退了 */ } });
   attachMedia();
-
-  // mac 上抓系统音频（外部音乐模式要「响起时压低环境音」）。Windows 上不需要：
-  // 那边页面自己 getUserMedia 拿虚拟声卡，主进程不参与。
-  // isMainWindow 拦住子窗口——番茄钟小窗和桌面放映窗也加载 preload，
-  // 但它们没有理由能起停一个系统级的抓取进程。
-  const audioTap = attachAudioTap({ isMainWindow: sender => !!mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents });
-  app.on('will-quit', () => { try { audioTap.stop(); } catch { /* 已经退了 */ } });
-
-  // macOS 13+ 上更省事的一条路：ScreenCaptureKit 按 App 抓播放器的音频，
-  // 不装驱动、不改系统输出，只要一次「屏幕与系统音频录制」授权。
-  // 页面先试这条，起不来（老系统 / 模块缺失）才退回上面的 tap 与虚拟声卡。
-  // 同样只认主窗口——子窗口也在跑 preload，但没有理由能起停一路系统级抓取。
-  const systemAudio = attachSystemAudio({ isMainWindow: sender => !!mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents });
-  app.on('will-quit', () => { try { systemAudio.stop(); } catch { /* 已经退了 */ } });
-  ipcMain.on('line:watch', (event, bundle) => { systemAudio.watch(event.sender, bundle); });
-  ipcMain.on('line:stop', () => { systemAudio.stop(); });
+  const audioTap = attachAudioTap({ isMainWindow });
+  const systemAudio = attachSystemAudio({ isMainWindow });
+  ipcMain.on('line:watch', (event, request) => systemAudio.watch(event.sender, request));
+  ipcMain.on('line:stop', (event, request) => { if (isMainWindow(event.sender)) systemAudio.stop(request?.id); });
+  ipcMain.on('line:volume', (event, request) => { void systemAudio.volume(event.sender, request); });
 
   // 默认一律拒绝，只放行音频输入（外部音乐的虚拟声卡）。
   // 摄像头、屏幕采集、通知、地理位置等仍然全部拒绝。
@@ -153,10 +149,11 @@ app.whenReady().then(() => {
   });
   /**
    * 麦克风权限。macOS 26 的「麦克风」设置页是只读记录，没有「+」，
-   * 条目只能由 app 自己请求后产生。所以页面要开外部音乐时先请主进程问一次。
+   * 条目只能由 app 自己请求后产生。只在已选中兼容的虚拟输入时申请。
    * 结果走 mic:result；非 macOS 直接回 true（那边 getUserMedia 自己会弹框）。
    */
   ipcMain.on('mic:ask', async (event) => {
+    if (!isMainWindow(event.sender)) return;
     let granted = true;
     if (process.platform === 'darwin') {
       const { systemPreferences } = require('electron');
@@ -165,33 +162,25 @@ app.whenReady().then(() => {
     if (!event.sender.isDestroyed()) event.sender.send('mic:result', granted);
   });
 
-  /**
-   * 「有声音在放，别让系统睡着」。
-   *
-   * 为什么这件事只能由主进程做：`powerSaveBlocker` 是 Electron 的进程级声明，
-   * 页面里放音频本身并不保险（Windows 上装了声卡驱动的机器仍可能进睡眠，
-   * Mac 上合盖直接中断）。所以页面只说「现在在响 / 现在不响了」，由这里记账。
-   *
-   * 用 `prevent-app-suspension` 而不是 `prevent-display-sleep`：后者会让显示器
-   * 永远亮着，那是另一种打扰；我们只要系统别挂起，屏幕照用户的设置关。
-   *
-   * 只保留一个 id：页面可能连发多次 true（切歌时 status 抖动），重复 start
-   * 会泄漏 blocker，而且 Electron 里没有「按 id 查重」的接口，只能自己记。
-   */
+  // 系统可以关屏。仅在 Raven 播放时持有一个防挂起请求。
   let sleepBlocker = null;
-  ipcMain.on('power:hold', (_event, on) => {
-    const want = on === true;
-    if (want && sleepBlocker === null) {
-      sleepBlocker = powerSaveBlocker.start('prevent-app-suspension');
-    } else if (!want && sleepBlocker !== null) {
-      powerSaveBlocker.stop(sleepBlocker);
-      sleepBlocker = null;
-    }
+  function releasePower() {
+    if (sleepBlocker === null) return;
+    powerSaveBlocker.stop(sleepBlocker);
+    sleepBlocker = null;
+  }
+  ipcMain.on('power:hold', (event, on) => {
+    if (!isMainWindow(event.sender)) return;
+    if (on !== true) releasePower();
+    else if (sleepBlocker === null) sleepBlocker = powerSaveBlocker.start('prevent-app-suspension');
   });
-  app.on('will-quit', () => {
-    if (sleepBlocker !== null) { try { powerSaveBlocker.stop(sleepBlocker); } catch { /* 已经退了 */ } sleepBlocker = null; }
-  });
+  releasePlayback = () => {
+    releasePower();
+    systemAudio.stop();
+    audioTap.stop();
+    nowPlaying?.stop();
+  };
+  app.on('will-quit', releasePlayback);
 });
-// 小组件是独立窗口，主窗口关掉后它还在，所以不能靠「窗口全关」来退出。
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 }

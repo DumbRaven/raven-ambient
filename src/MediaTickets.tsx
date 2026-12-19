@@ -1,16 +1,5 @@
-// 相集的票根。
-//
-// 照 `.tools/ref-ticket/ref-1.jpg` 做的：米白纸、左侧画面四周一圈齿孔、
-// 右侧一条窄票根。比例直接取自那张图（1124×563，画面 69.2%、票根 30.6%），
-// 量法见 `.tools/ticket-props.cjs`。
-//
-// 用户 m14144 定的交互：
-//   点击 → 票根浮起放大 → 用户自己按住票根往上撕 → 撕开的右半边烧成灰散掉
-//   → 左半边画面飞进放映台，成为当前播放项。
-//
-// 「撕」必须是人拖出来的，不能自动播：这一下既是确认，也是让他看清自己点的是哪张。
-// 判据（拖多少算撕开、灰烬怎么散、飞行落点）在 ticket-tear.ts，纯函数，有测试。
-import { useCallback, useEffect, useRef, useState } from 'react';
+// 相集的票根。打开后整条往下撕，松手确认，再把画面送进当前版式的放映框。
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, Trash2 } from 'lucide-react';
 import { mediaSrc } from './media';
 import { folderOf, titleOf } from './media-text';
@@ -19,15 +8,12 @@ import {
   ticketShape, ticketShowtime, ticketStamp,
 } from './ticket.ts';
 import {
-  flightOf, flightSelectors, pickFlightRect, shouldTear, tearDrop,
+  flightOf, flightSelectors, pickFlightRect, seamProgress, shouldTear, slideOf, tearDrop, TEAR_TRIGGER,
 } from './ticket-tear.ts';
 import { PAPER_FILTER_ID, paperFilterMarkup } from './paper.ts';
 import type { MediaItem } from './records';
 
-/** 撕下来的票根滑出浮层要多久。和 CSS 里 ticket-slide 的关键帧长度一致，改一处要改两处。 */
-export const SLIDE_MS = 260;
-/** 画面从浮层飞进放映台要多久。 */
-export const FLY_MS = 520;
+export const FLY_MS = 400;
 
 /**
  * 视频封面：读元数据之后往后跳一点再画。
@@ -248,12 +234,27 @@ function Ticket({
 
 type Phase = 'idle' | 'cutting' | 'flying';
 
-/**
- * 浮起来的那一张。
- *
- * 三个阶段各自占一个状态，不用一堆布尔：撕的时候不飞、撕完才飞，
- * 用布尔表达这三种互斥关系会写出八个组合，其中有几个不可能出现。
- */
+type TicketDrag = {
+  id: number;
+  startY: number;
+  height: number;
+  lastY: number;
+  lastTime: number;
+  velocity: number;
+};
+
+function rectOf(element: Element) {
+  const { x, y, width, height } = element.getBoundingClientRect();
+  return { x, y, w: width, h: height };
+}
+
+function finishEntrance(element: Element | null | undefined, name: string) {
+  const entrance = element?.getAnimations().find(animation =>
+    animation instanceof CSSAnimation && animation.animationName === name,
+  );
+  if (entrance?.playState === 'running') entrance.finish();
+}
+
 function TicketStage({
   item, index, template, onClose, onDone, onForget, confirming,
 }: {
@@ -268,173 +269,150 @@ function TicketStage({
   confirming: boolean;
 }) {
   const [phase, setPhase] = useState<Phase>('idle');
-  /* 手往下拖了多少像素。整条票根跟着这个数往下平移，就这么多。
-     用像素而不是 0~1 的比例：票根要**跟手走一样的距离**，换算成比例再乘回去
-     会丢掉 px 精度，还会在手停下时因为四舍五入抖。
-
-     **但它不放在 state 里。** 拖拽时每一帧都变，setState 会把整个 TicketStage
-     子树（含四版式票面的 TicketFace）重渲染一次，60 次/秒——用户 m02848 说的
-     「有点卡，不太跟手」就是这个。位移只是给 CSS 一个数，React 不需要知道它变了，
-     所以直接写元素上的 `--drop`，只有「够不够撕开」这种真正要换 DOM 的东西才走 state。 */
-  const painted = useRef(0);
-  const liftRef = useRef<HTMLDivElement>(null);
-  // 按住期间不能有过渡，否则纸会追在手指后面漂；松手才放开。
   const [holding, setHolding] = useState(false);
-  // 已经拖过阈值：松手就断。只用来换视觉提示，不参与判定。
   const [tearable, setTearable] = useState(false);
-  const [flying, setFlying] = useState<{ dx: number; dy: number; scale: number } | null>(null);
-  const drag = useRef<{ id: number; startY: number; height: number } | null>(null);
-  const timers = useRef<number[]>([]);
+  const drag = useRef<TicketDrag | null>(null);
+  const liftRef = useRef<HTMLDivElement>(null);
   const shotRef = useRef<HTMLSpanElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLSpanElement>(null);
 
-  useEffect(() => () => { timers.current.forEach(window.clearTimeout); }, []);
-
-  // 浮层一打开就把焦点搬进票根。不搬的话焦点还留在下面网格里那张票上，
-  // 而网格此刻是 inert —— 浏览器会把焦点丢给 <body>，键盘用户当场失联。
-  useEffect(() => {
-    panelRef.current?.focus();
+  // 连续位移直接交给 CSS，只有跨过确认线才需要 React 更新票面状态。
+  const paint = useCallback((dy: number, height: number) => {
+    const lift = liftRef.current;
+    if (!lift) return;
+    lift.style.setProperty('--drop', `${tearDrop(dy)}px`);
+    lift.style.setProperty('--ticket-seam', String(seamProgress(dy, height)));
+    setTearable(shouldTear(dy, height));
   }, []);
 
-  const finish = () => {
-    timers.current.push(window.setTimeout(() => onDone(item.id), FLY_MS));
-  };
+  const cancelDrag = useCallback(() => {
+    const state = drag.current;
+    if (!state) return;
+    drag.current = null;
+    setHolding(false);
+    paint(0, state.height);
+  }, [paint]);
 
-  /**
-   * 票根已经撕下来了：等它滑出浮层，再让画面飞向放映台。
-   *
-   * 顺序不能反。画面飞走的落点是放映台，票根滑走的落点是屏幕下方，
-   * 两条轨迹方向相反；同时开跑的话，眼睛不知道该跟哪一条。
-   */
-  function detach() {
+  useEffect(() => {
+    panelRef.current?.focus({ preventScroll: true });
+    window.addEventListener('blur', cancelDrag);
+    return () => window.removeEventListener('blur', cancelDrag);
+  }, [cancelDrag]);
+
+  // styles.css 在减少动态效果时会完全禁用动画，切换偏好也会打断 animationend。
+  useLayoutEffect(() => {
+    if (phase === 'idle') return;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const finish = () => { if (reduced.matches) onDone(item.id); };
+    finish();
+    reduced.addEventListener('change', finish);
+    return () => reduced.removeEventListener('change', finish);
+  }, [phase, item.id, onDone]);
+
+  function fly() {
+    const room = stageRef.current?.closest('.media-room');
+    const screen = room?.querySelector('.theater-screen');
+    const shot = shotRef.current;
+    const lift = liftRef.current;
+    if (!room || !screen || !shot || !lift) { onDone(item.id); return; }
+
+    const bounds = rectOf(screen);
+    const candidates = flightSelectors(template).map(selector => {
+      const element = room.querySelector(selector);
+      return element && { element, rect: rectOf(element) };
+    });
+    const to = pickFlightRect(candidates.map(candidate => candidate?.rect), bounds);
+    const flight = flightOf(rectOf(shot), to);
+    lift.style.setProperty('--fly-x', `${flight.dx}px`);
+    lift.style.setProperty('--fly-y', `${flight.dy}px`);
+    lift.style.setProperty('--fly-scale', String(flight.scale));
+    lift.style.setProperty('--fly-scale-y', String(flight.scaleY));
+    // 拼贴的左上角由画面块的 SVG 遮罩决定；铺满的版式沿用幕布圆角。
+    const media = candidates.find(candidate => candidate && candidate.rect.w > 0 && candidate.rect.h > 0);
+    const target = template === 'collage' && to !== bounds && media ? media.element : screen;
+    const shape = getComputedStyle(target);
+    lift.style.setProperty('--fly-mask', shape.maskImage);
+    lift.style.setProperty('--fly-radius', shape.borderRadius);
+    setPhase('flying');
+  }
+
+  function detach(drop = 0, velocity = 0, pause = 0) {
+    const lift = liftRef.current;
+    if (!lift || phase !== 'idle') return;
+    finishEntrance(lift, 'ticket-lift-up');
+    // 从相册下方打开时，先让幕布回到视口，再量它在当前版式里的位置。
+    const screen = stageRef.current?.closest('.media-room')?.querySelector('.theater-screen');
+    screen?.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+    const slide = slideOf(drop, lift.getBoundingClientRect().top, window.innerHeight, velocity, pause);
+    lift.style.setProperty('--drop', `${drop}px`);
+    lift.style.setProperty('--ticket-seam', '1');
+    lift.style.setProperty('--slide-end', `${slide.end}px`);
+    lift.style.setProperty('--slide-time', `${slide.duration}ms`);
+    lift.style.setProperty('--slide-easing', slide.easing);
+    setTearable(true);
     setPhase('cutting');
-    timers.current.push(window.setTimeout(() => {
-      // 画面飞向放映台。落点按版式分别取：拼贴的画面块只占屏幕左上 63%×65%，
-      // 拿 `.theater-screen` 的话会飞偏、还飞大一圈（用户 m14515 报的就是这个）。
-      const from = shotRef.current?.getBoundingClientRect();
-      const screen = document.querySelector('.theater-screen')?.getBoundingClientRect();
-      if (from && screen) {
-        const bounds = { x: screen.x, y: screen.y, w: screen.width, h: screen.height };
-        const candidates = flightSelectors(template)
-          .map(selector => document.querySelector(selector)?.getBoundingClientRect());
-        const to = pickFlightRect(
-          candidates.map(rect => (rect ? { x: rect.x, y: rect.y, w: rect.width, h: rect.height } : null)),
-          bounds,
-        );
-        setFlying(flightOf(
-          { x: from.x, y: from.y, w: from.width, h: from.height },
-          to,
-        ));
-      }
-      setPhase('flying');
-      finish();
-    }, SLIDE_MS));
   }
 
-  /**
-   * 把手的位移写进 `--drop`。
-   *
-   * 直接操作 DOM，不经过 state —— 理由见上面 `painted` 那段。
-   * 用一个 ref 记住上次写进去的数，值没变就不碰 DOM：
-   * pointermove 一次拖拽能来几百条，多数是同一像素反复触发。
-   */
-  function paint(dy: number) {
-    const next = tearDrop(dy);
-    if (painted.current === next) return;
-    painted.current = next;
-    liftRef.current?.style.setProperty('--drop', `${next.toFixed(1)}px`);
-  }
-
-  function down(event: React.PointerEvent) {
-    if (phase !== 'idle' || event.button !== 0) return;
-    // 开始撕之前先掐掉浏览器的默认手势：默认会拖选文字、把图片拖成幽灵图。
-    // CSS 那边也写了 user-select: none，但预防一次更保险——鼠标按下时
-    // 默认行为一旦启动，事后再改就晚了（拖到一半满屏蓝底白字）。
+  function down(event: React.PointerEvent<HTMLSpanElement>) {
+    const lift = liftRef.current;
+    if (!lift || phase !== 'idle' || drag.current || event.button !== 0) return;
     event.preventDefault();
-    const panel = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    drag.current = { id: event.pointerId, startY: event.clientY, height: panel.height };
-    // 指针捕获抓不到就别抓（合成事件、或指针已经抬起时会抛 NotFoundError）。
-    // 不能让这一句把后面的 setHolding 一起打断——断了 data-holding 就一直是
-    // 'false'，关过渡的那组规则不生效，表现是「按住没反应、纸不跟手」。
-    // 和 LayerStack 那两处是同一个坑，那边 2026-11 就因为没包它量到过同样现象。
+    // 入场尚未结束就按下时，先固定几何尺寸。回弹中重抓从当前纸面接手。
+    finishEntrance(lift, 'ticket-lift-up');
+    const panel = event.currentTarget.getBoundingClientRect();
+    const offset = tearDrop(panel.top - lift.getBoundingClientRect().top);
+    drag.current = {
+      id: event.pointerId, startY: event.clientY - offset, height: panel.height,
+      lastY: event.clientY, lastTime: event.timeStamp, velocity: 0,
+    };
     try {
-      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+      event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
-      /* 抓不到也没关系：move/up 的监听本来就挂在元素自己身上 */
+      // 合成指针或已抬起的指针可能无法捕获，面板自己的事件仍可处理。
     }
     setHolding(true);
+    paint(offset, panel.height);
   }
 
-  /**
-   * 往下拖 = 整条票根往下走。**只认正数**：往上推不倒退
-   * （已经滑走的票根不会自己长回来），从别处移进来也一样。
-   */
   function move(event: React.PointerEvent) {
     const state = drag.current;
-    if (!state || state.id !== event.pointerId) return;
-    const dy = event.clientY - state.startY;
-    paint(dy);
-    // 阈值只跨一次，跨过去那一下才需要重渲染（换 data-tearable 的视觉提示）。
-    setTearable(shouldTear(dy, state.height));
+    if (!state || state.id !== event.pointerId || state.lastY === event.clientY) return;
+    const elapsed = event.timeStamp - state.lastTime;
+    if (elapsed > 0) state.velocity = (event.clientY - state.lastY) / elapsed;
+    state.lastY = event.clientY;
+    state.lastTime = event.timeStamp;
+    paint(event.clientY - state.startY, state.height);
   }
 
   function up(event: React.PointerEvent) {
     const state = drag.current;
     if (!state || state.id !== event.pointerId) return;
-    drag.current = null;
-    setTearable(false);
-    const dy = event.clientY - state.startY;
-    if (shouldTear(dy, state.height)) {
-      // 撕开了：位移钉在松手那一刻，剩下的路交给 ticket-slide。
-      paint(dy);
-      setHolding(false);
-      detach();
-    } else {
-      // 没拖够：归零，由 CSS 的过渡把票根推回原处。
-      // **先松 holding 再归零**：holding 期间那条 transition: none 还在，
-      // 同一帧里归零就是硬跳回原位，纸会瞬移。等这次渲染落地（下一帧）
-      // 过渡才重新生效，那时再改值才是滑回去。
-      setHolding(false);
-      requestAnimationFrame(() => paint(0));
+    const dy = tearDrop(event.clientY - state.startY);
+    if (!shouldTear(dy, state.height)) {
+      cancelDrag();
+      return;
     }
+    drag.current = null;
+    setHolding(false);
+    detach(dy, state.velocity, event.timeStamp - state.lastTime);
   }
 
-  /**
-   * 键盘撕开：与「拖动越过阈值」走同一条后续链路。
-   *
-   * 不模拟一次假的拖拽（那要伪造 pointerId、clientY 与 getBoundingClientRect），
-   * 直接把「越过阈值之后该发生的事」重放一遍：进度钉满 → detach()。
-   * 后续的滑落、飞行、onDone 完全复用，两条路径不会各改各的。
-   *
-   * 键盘路径没有「拖了多远」这个量，所以 --drop 保持 0：撕口直接裂到满，
-   * 滑落的那段路全靠 ticket-slide 关键帧自己走完。
-   */
-  function tear() {
-    if (phase !== 'idle') return;
-    setTearable(false);
-    detach();
+  function cancelPointer(event: React.PointerEvent) {
+    if (drag.current?.id === event.pointerId) cancelDrag();
   }
 
-  // 整条票根往下挪多少，只由这一个数决定。CSS 把它贴到 translate 上。
-  // --drop 不在这里：它在拖拽期间由 paint() 直接写到元素上（见上面的说明），
-  // React 不持有它，也就不会每帧重渲染。
   const style = {
-    ...(flying
-      ? {
-        '--fly-x': `${flying.dx.toFixed(1)}px`,
-        '--fly-y': `${flying.dy.toFixed(1)}px`,
-        '--fly-scale': flying.scale.toFixed(3),
-      }
-      : {}),
+    '--tear-trigger': TEAR_TRIGGER,
+    '--fly-time': `${FLY_MS}ms`,
   } as React.CSSProperties;
-
 
   return (
     <div
       className="ticket-stage"
       data-phase={phase}
       ref={stageRef}
+      style={style}
       onClick={event => { if (event.target === stageRef.current) onClose(); }}
       onDragStart={event => event.preventDefault()}
     >
@@ -444,6 +422,7 @@ function TicketStage({
         className={`ticket-remove ${confirming ? 'armed' : ''}`}
         aria-label={confirming ? `确认移出 ${titleOf(item)}` : `移出 ${titleOf(item)}`}
         onClick={onForget}
+        disabled={phase !== 'idle'}
       >
         {confirming ? <Check size={13} /> : <Trash2 size={13} />}
         {confirming ? '再点一次移出' : '移出'}
@@ -451,12 +430,17 @@ function TicketStage({
       <div
         className="ticket-lift"
         ref={liftRef}
-        style={style}
         data-shape={ticketShape(item.id)}
         data-holding={holding ? 'true' : 'false'}
         data-tearable={tearable ? 'true' : 'false'}
       >
-        <span className="ticket-lift-shot" ref={shotRef}>
+        <span
+          className="ticket-lift-shot"
+          ref={shotRef}
+          onAnimationEnd={event => {
+            if (event.animationName === 'ticket-fly' && phase === 'flying') onDone(item.id);
+          }}
+        >
           <TicketShot item={item} playing />
         </span>
         <span
@@ -466,19 +450,24 @@ function TicketStage({
              role=button + tabIndex 是这里唯一诚实的表达——屏幕阅读器读到的
              「放映 X」与按下去发生的事完全一致。 */
           role="button"
-          tabIndex={0}
+          tabIndex={phase === 'idle' ? 0 : -1}
           aria-label={`撕开票根，放映 ${titleOf(item)}`}
           aria-disabled={phase !== 'idle'}
           onKeyDown={event => {
             if (event.key !== 'Enter' && event.key !== ' ') return;
             // 空格默认会滚页面；Enter 在某些容器上会触发点按。两条都要拦。
             event.preventDefault();
-            tear();
+            event.stopPropagation();
+            if (!event.repeat && !drag.current) detach();
           }}
           onPointerDown={down}
           onPointerMove={move}
           onPointerUp={up}
-          onPointerCancel={up}
+          onPointerCancel={cancelPointer}
+          onLostPointerCapture={cancelPointer}
+          onAnimationEnd={event => {
+            if (event.animationName === 'ticket-slide' && phase === 'cutting') fly();
+          }}
         >
           {/* 一份票面，整体往下走。不再裁成两段：拆开之后就必然要处理
               「两段谁压谁」「裁完再挪会不会错位」这些问题，而用户要的只是
@@ -487,7 +476,7 @@ function TicketStage({
             <TicketFace item={item} index={index} />
           </span>
         </span>
-        {phase === 'idle' && <span className="ticket-tip">按住票根往下撕，或按回车</span>}
+        {phase === 'idle' && !holding && <span className="ticket-tip">下拉票根 · 回车放映</span>}
       </div>
     </div>
   );
@@ -531,8 +520,19 @@ export default function MediaTickets({ items, active, seen, currentId, listRef, 
   // 关掉浮层之后把焦点还给「打开它的那张票」。不还的话焦点落到 <body>，
   // 键盘用户得从头 Tab 一遍才能继续挑下一张。
   const opener = useRef<HTMLElement | null>(null);
+  const landed = useRef('');
 
   const close = useCallback(() => { setOpenId(''); }, []);
+
+  // 画面已贴进框里。只收掉这次换片附带的淡入，避免刚落稳又闪回底色。
+  useLayoutEffect(() => {
+    if (!landed.current) return;
+    if (landed.current === currentId) {
+      const room = listRef.current?.closest('.media-room');
+      finishEntrance(room?.querySelector('.theater-screen .tpl-media'), 'tpl-media-in');
+    }
+    landed.current = '';
+  }, [currentId, listRef, openId]);
 
   /**
    * 关掉浮层之后把焦点还给「打开它的那张票」。不还的话焦点落到 <body>，
@@ -569,7 +569,7 @@ export default function MediaTickets({ items, active, seen, currentId, listRef, 
   }, []);
   const pageInfo = pageOf(items.length, page);
   const slips = slipPage(items, pageInfo.index);
-  const opened = openId ? items.find(item => item.id === openId) : undefined;
+  const opened = active && openId ? items.find(item => item.id === openId) : undefined;
   const openedIndex = opened ? items.findIndex(item => item.id === opened.id) : 0;
 
   /**
@@ -597,6 +597,7 @@ export default function MediaTickets({ items, active, seen, currentId, listRef, 
 
   useEffect(() => {
     if (!openId) return;
+    if (!active) { close(); return; }
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') { close(); return; }
       if (event.key !== 'Tab') return;
@@ -628,7 +629,7 @@ export default function MediaTickets({ items, active, seen, currentId, listRef, 
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [openId, close]);
+  }, [openId, active, close]);
 
   return (
     <>
@@ -693,7 +694,12 @@ export default function MediaTickets({ items, active, seen, currentId, listRef, 
           index={openedIndex}
           template={template}
           onClose={close}
-          onDone={id => { setOpenId(''); opener.current = null; onPick(id); }}
+          onDone={id => {
+            landed.current = id;
+            opener.current = null;
+            close();
+            onPick(id);
+          }}
           onForget={() => forget(opened.id)}
           confirming={forgetId === opened.id}
         />

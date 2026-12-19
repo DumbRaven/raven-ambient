@@ -40,6 +40,8 @@ const SEND = new Set([
   'focus:action',
   /** 桌面放映窗上按下的动作（切歌、换石头、改雨量、回传图层）。 */
   'stage:command',
+  // 桌面窗装好绘制监听后再取首帧，加载期间的快照由主进程保留。
+  'stage:ready',
   /** 主窗口把放映快照推给主进程，由它转给桌面窗。 */
   'stage:snapshot',
   // 设置面板点了「检查更新」。主进程去问一次 GitHub，结果走 receive 的 update:result。
@@ -55,8 +57,7 @@ const SEND = new Set([
   /**
    * macOS 系统音频抓取的开关（外部音乐模式的音频来源）。
    *
-   * Windows 上这一层不存在：那边是页面自己 getUserMedia 拿虚拟声卡。
-   * mac 上要由主进程起一个子进程去读 Core Audio tap，所以页面得能请它开关。
+   * 老版 Mac 的 Core Audio tap 兼容路径。
    * 只接受主窗口的请求，子窗口发来的一律丢弃（见 electron/audio-tap.cjs）。
    */
   'tap:start',
@@ -79,16 +80,11 @@ const SEND = new Set([
    */
   'power:hold',
   /**
-   * macOS 上请主进程抓「外部播放器」自己的音频（ScreenCaptureKit，按 App 抓）。
-   * 参数是现在播放器的 bundle id，页面从系统媒体会话拿到；空字符串表示
-   * 「先挂上，等我知道是谁在放再说」。
-   *
-   * 与上面 tap:start / tap:stop 那条老路并存：SCK 能用时走这条（macOS 13+ 才有），
-   * 用不了才退回 tap（Core Audio 子进程）或虚拟声卡。三者的取舍见
-   * electron/system-audio-sck.cjs 顶部。
+   * 两端只传播放器电平。音量请求只作用在当前目标上。
    */
   'line:watch',
   'line:stop',
+  'line:volume',
 ]);
 
 /**
@@ -139,18 +135,9 @@ const RECEIVE = new Set([
    * 文件系统；而且这段数据一进页面就会被喂进 WebAudio，没有落盘的必要。
    */
   'tap:chunk',
-  /**
-   * SCK 那条路的两个回话通道（与 line:watch / line:stop 成对）。
-   *
-   *   line:level —— 一个 0~1 的原始 RMS。静音时主进程主动推 0，
-   *                 因为 SCK 在没声音的时候一块数据都不给（见 electron/system-audio-sck.cjs）。
-   *   line:state —— 这条路的状态：`{ok:true, reason}` 已挂上 / `{ok:false, reason}`
-   *                 起不来（reason 三选一：missing 模块缺失 / denied 没授权 / error 出错了）。
-   *
-   * ⚠ 这段注释里不要出现单引号字符串：tests/channels.test.ts 用正则从两个 Set 里
-   * 抽所有单引号字面量来守白名单。
-   */
+  // 同一订阅的电平和连接状态均携带 id；音量回复使用独立请求号。
   'line:level',
+  'line:volume-result',
   'line:state',
 ]);
 
@@ -158,9 +145,7 @@ contextBridge.exposeInMainWorld('raven', {
   /**
    * 宿主平台。`'darwin'` / `'win32'` / `'linux'`。
    *
-   * 页面需要它来选「外部音乐」的音频来源：Windows 走虚拟声卡（getUserMedia），
-   * macOS 走主进程的 Core Audio tap。这不是能力，只是一个事实，暴露出去没有风险
-   * ——真正能被滥用的那些（fs、child_process）仍然一样都没有。
+   * 实际能用的采集方式以主进程返回的状态为准。
    *
    * 沙箱里的 preload 有 `process.platform` 的只读副本，这里直接透出来。
    */

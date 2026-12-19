@@ -6,8 +6,7 @@
 //   NowPlaying.exe --watch      长驻，状态变化时往 stdout 写一行 JSON
 //   NowPlaying.exe --once       查一次就退出（调试用）
 //   NowPlaying.exe --list       列出所有媒体会话，看能认出谁
-//
-// 只读，不控制别人的播放器，不改任何系统设置。
+//   NowPlaying.exe --volume PID EXE [0..100]   读或调整正在跟随的应用会话音量
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -137,8 +136,6 @@ class Snapshot {
 }
 
 class Program {
-    // 认得的音乐播放器。按优先级排：越靠前越优先。
-    // 浏览器也在列，因为很多人直接用网页版听歌；但它的缩略图常常是视频画面，所以排在后面。
     // 主循环和读 stdin 的线程都碰它，用并发队列，各自不用加锁。
     static readonly ConcurrentQueue<string> commands = new ConcurrentQueue<string>();
 
@@ -155,6 +152,7 @@ class Program {
     /// </summary>
     static volatile bool stdinClosed = false;
 
+    // SMTC 优先级从上到下。打包应用的进程名映射另见 system-audio-win.cjs 的 ALIASES。
     static readonly string[] known = {
         "cloudmusic",       // 网易云音乐
         "qqmusic",          // QQ 音乐
@@ -166,6 +164,7 @@ class Program {
         "musicbee",
         "aimp",
         "potplayer",
+        "itunes", "zunemusic", "media.player",
         "chrome", "msedge", "firefox",     // 网页播放器兜底
         "telegram",         // 常见于语音/视频，缩略图不是封面，放最后但仍可显示歌名
     };
@@ -310,6 +309,7 @@ class Program {
 
     static int Main(string[] args) {
         string mode = args.Length > 0 ? args[0] : "--once";
+        if (mode == "--volume") return SessionVolume.Run(args);
         GlobalSystemMediaTransportControlsSessionManager mgr;
         try {
             mgr = Win.Get(GlobalSystemMediaTransportControlsSessionManager.RequestAsync());

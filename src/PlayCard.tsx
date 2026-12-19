@@ -8,6 +8,7 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Music2, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume2, Waves } from 'lucide-react';
 import type { PlayOrder } from './records';
 import { orderNames } from './records';
+import PlayerVolume from './PlayerVolume';
 
 /**
  * 波形柱子的数量。
@@ -19,7 +20,7 @@ const BARS = 32;
 
 export default function PlayCard({
   open, playing, title, subtitle, cover, time, duration, timeValue, durationValue, level,
-  musicOn, ambientOn, musicReady, lineMode, order, master,
+  musicOn, ambientOn, musicReady, lineMode, externalApp, receiving, canControl, order, master,
   onClose, onToggle, onPrev, onNext, onSeek, onToggleMusic, onToggleAmbient, onOrder, onMaster,
 }: {
   open: boolean;
@@ -38,6 +39,9 @@ export default function PlayCard({
   ambientOn: boolean;
   musicReady: boolean;
   lineMode: boolean;
+  externalApp?: string;
+  receiving?: boolean;
+  canControl: boolean;
   order: PlayOrder;
   master: number;
   onClose: () => void;
@@ -127,7 +131,9 @@ export default function PlayCard({
           ))}
         </div>
 
-        <div className="play-card-progress">
+        {lineMode ? (
+          open && externalApp && <PlayerVolume key={externalApp} app={externalApp} receiving={receiving} />
+        ) : <div className="play-card-progress">
           <span>{time}</span>
           <input
             type="range" aria-label="音乐进度" min={0} max={1000} step={1} value={Math.round(percent * 1000)}
@@ -135,17 +141,17 @@ export default function PlayCard({
             style={{ '--fill': `${percent * 100}%` } as CSSProperties}
           />
           <span>{duration}</span>
-        </div>
+        </div>}
 
         <div className="play-card-transport">
           <button className="icon-button order-button" aria-label={lineMode ? '外部音乐模式：顺序由播放器决定' : `播放顺序：${orderNames[order]}`} title={lineMode ? '顺序由外部播放器决定' : orderNames[order]} disabled={lineMode} onClick={onOrder}>
             {order === 'repeat-one' ? <Repeat1 size={15} /> : order === 'shuffle' ? <Shuffle size={15} /> : <Repeat size={15} />}
           </button>
-          <button className="icon-button" aria-label="上一首" onClick={onPrev}><SkipBack size={16} /></button>
-          <button className="main-play" aria-label={playing ? '暂停' : '播放'} onClick={onToggle}>
+          <button className="icon-button" aria-label="上一首" disabled={!canControl} onClick={onPrev}><SkipBack size={16} /></button>
+          <button className="main-play" aria-label={playing ? '暂停' : '播放'} disabled={!canControl} onClick={onToggle}>
             <span className="main-play-icon" key={playing ? 'pause' : 'play'}>{playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}</span>
           </button>
-          <button className="icon-button" aria-label="下一首" onClick={onNext}><SkipForward size={16} /></button>
+          <button className="icon-button" aria-label="下一首" disabled={!canControl} onClick={onNext}><SkipForward size={16} /></button>
           <button className={`icon-button channel-toggle ${ambientOn ? 'on' : ''}`} aria-label={ambientOn ? '暂停环境音' : '播放环境音'} aria-pressed={ambientOn} onClick={onToggleAmbient}>
             <Waves size={15} />
             {!ambientOn && <i className="channel-slash" />}
@@ -158,8 +164,8 @@ export default function PlayCard({
             {!musicOn && <i className="channel-slash" />}
           </button>
           <Volume2 size={13} />
-          <input className="master-slider" type="range" aria-label="总音量" min={0} max={100} value={master} onChange={event => onMaster(Number(event.target.value))} style={{ '--fill': `${master}%` } as CSSProperties} />
-          <span className="play-card-order">{lineMode ? '顺序由外部播放器决定' : orderNames[order]}</span>
+          <input className="master-slider" type="range" aria-label={lineMode ? 'Raven 音量' : '总音量'} min={0} max={100} value={master} onChange={event => onMaster(Number(event.target.value))} style={{ '--fill': `${master}%` } as CSSProperties} />
+          <span className="play-card-order">{lineMode ? 'Raven 音量' : orderNames[order]}</span>
         </div>
       </div>
     </>

@@ -32,9 +32,10 @@ export default function ListeningRoom({ cabinet, status, externalDisc, shownOutg
   // 外部音乐优先，其次是刚退场的那张，然后是当前播放的。
   // 三者的 key 不同，换碟动画才会重播。
   const externalInfo = externalDisc?.kind === 'external' ? externalDisc.info : undefined;
+  const spinning = externalInfo ? nowPlaying.playing : status.running;
   const disc = externalInfo ? (
     <div className="platter-disc disc-swap" key={`ext:${externalInfo.app}:${externalInfo.title}`}>
-      <RecordPlayer disc={externalDisc!} spinning={status.running && nowPlaying.playing} />
+      <RecordPlayer disc={externalDisc!} spinning={spinning} />
     </div>
   ) : shownOutgoing ? (
     <div className="platter-disc disc-leaving" key={`out:${shownOutgoing.id}`}>
@@ -57,13 +58,13 @@ export default function ListeningRoom({ cabinet, status, externalDisc, shownOutg
 
   return (
     <section className="listening-room">
-      <div className={`turntable ${status.running ? 'is-playing' : ''}`}>
+      <div className={`turntable ${spinning ? 'is-playing' : ''}`}>
         <div className="platter">{disc}</div>
         <div className="tonearm">
           <span />
           <i />
         </div>
-        <span className={`power-light ${status.running ? 'on' : ''}`} />
+        <span className={`power-light ${spinning ? 'on' : ''}`} />
         <span className="rpm">
           33 ⅓
           <br />
@@ -83,8 +84,7 @@ export default function ListeningRoom({ cabinet, status, externalDisc, shownOutg
             <span>{cabinet.ambience.length} / 8 · 一起循环</span>
           </div>
           <MusicQueue variant="ambient" queue={cabinet.ambience} records={cabinet.records} muted={cabinet.muted} onToggle={onToggleAmbience} onPlay={() => undefined} onRemove={onChoose} onReorder={ambience => onChange({ ambience })} />
-          {!cabinet.ambience.length && <p className="queue-empty">外部音乐已经在响了，再选几张环境音，让它有地方落脚。</p>}
-          <p className="line-mode-hint">音乐来自外部播放器，{status.ducked ? '正在为你让路。' : '这里只负责环境音。'}</p>
+          {!cabinet.ambience.length && <p className="queue-empty">去唱片柜选一张环境音。</p>}
         </>
       ) : (
         <>

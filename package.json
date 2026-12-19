@@ -48,7 +48,7 @@
       "electron/**/*",
       "build/raven-logo.png",
       "package.json",
-      "!electron/nowplaying/NowPlaying.cs"
+      "!electron/nowplaying/*.cs"
     ],
     "extraResources": [
       {

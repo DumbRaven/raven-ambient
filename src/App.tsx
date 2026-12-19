@@ -19,8 +19,7 @@ import PlayCard from './PlayCard';
 import { dismissSplash } from './splash';
 import { holdAwake } from './power-hold';
 import RollNumber from './roll-number';
-import { LineIn, isRetriable, lineInError } from './line-in';
-import { systemAudioHint } from './system-audio';
+import { LineIn, type LineState } from './line-in';
 import { appLabel, emptyNowPlaying, hasTrack, parseNowPlaying, type NowPlaying } from './now-playing';
 import { askNowPlaying, commandNowPlaying, listenNowPlaying } from './now-playing-bridge';
 import { askMedia, dropWallpapers, forgetMediaDir as forgetMediaDirGrant, forgetMediaFile as forgetMediaFileGrant, isInside, listenMedia, looseMedia, mergeMedia, pickMediaFiles, pickMediaFolder, replaceMediaDir, replaceWallpapers, rescanMediaFolder, restoreMediaDirs, scanWallpapers, toMediaItem, toWallpaperItem, type MediaMessage } from './media';
@@ -82,7 +81,7 @@ export default function App() {
   const [justAdded, setJustAdded] = useState<{ id: string; token: number }>();
   const justAddedTimer = useRef<number | undefined>(undefined);
   const [modal, setModal] = useState<Modal>(null);
-  const [importType, setImportType] = useState<RecordType>('music');
+  const [importType, setImportType] = useState<RecordType>('ambient');
   const [busy, setBusy] = useState('');
   const busyRef = useRef(false);
   const [notice, setNotice] = useState('');
@@ -98,20 +97,8 @@ export default function App() {
   const nameInputRef = useRef<HTMLInputElement>(null);
   const [sleepUntil, setSleepUntil] = useState(0);
   const [remaining, setRemaining] = useState(0);
-  // 外部音乐输入：开关一开就抓音频来源，不需要用户选
-  const [lineError, setLineError] = useState('');
-  // 「这台机器没有虚拟声卡」是常态而不是故障：它不占用 lineError（那个位置带「再试一次」），
-  // 由设置面板的电表行单独说明。和 lineError 分开存，是为了两句话不会同时出现。
-  // 只对 Windows 有意义——mac 上不存在「装没装声卡」这件事。
-  const [noCable, setNoCable] = useState(false);
-  // mac 那条路上「没接上」的原因，已经翻成给用户看的一句话。
-  //
-  // 为什么不用 noCable 那个布尔：mac 的失败有四种（不支持/没权限/缺程序/说不清），
-  // 每一种要用户做的事都不一样，压成一个布尔就只能说一句笼统的话，等于没说。
-  // 也不全塞进 lineError：那个位置带「再试一次」按钮，而「这台系统不支持」
-  // 点一百次也不会变，给一个假出路比不给更糟（规则见 src/line-in.ts）。
-  const [lineHint, setLineHint] = useState('');
-  const line = useRef(new LineIn());
+  const [line, setLine] = useState<LineState>({ kind: 'none' });
+  const [reconnect, setReconnect] = useState(0);
   // 正在试听哪一张。试听是「听一下就走」，8 秒后自己停，所以不放进 status 里。
   const [previewId, setPreviewId] = useState<string>();
   const previewTimer = useRef<number | undefined>(undefined);
@@ -129,16 +116,32 @@ export default function App() {
   // 波形要每帧都新鲜的电平，走 status 会被 200ms 的节流卡住，所以单独用定时器推一个计数。
   const [levelTick, setLevelTick] = useState(0);
   const filesInput = useRef<HTMLInputElement>(null), folderInput = useRef<HTMLInputElement>(null), imageInput = useRef<HTMLInputElement>(null), coverInput = useRef<HTMLInputElement>(null);
-  // 订阅系统媒体会话：模式开着才问，关掉就停掉辅助进程
+  // 手动开启和开机恢复共用一次订阅。独立启动环境音，重连时尊重用户手动暂停。
   useEffect(() => {
-    if (!cabinet.lineMode) { setNowPlaying(emptyNowPlaying); return; }
-    const stop = listenNowPlaying(raw => setNowPlaying(parseNowPlaying(raw)));
+    if (ready && cabinet.lineMode) player.current?.startAmbientOnly();
+  }, [ready, cabinet.lineMode]);
+
+  useEffect(() => {
+    if (!ready || !cabinet.lineMode || !player.current) {
+      setNowPlaying(emptyNowPlaying);
+      setLine({ kind: 'none' });
+      return;
+    }
+    const input = new LineIn(player.current, setLine);
+    const unsubscribe = listenNowPlaying(raw => {
+      const snapshot = parseNowPlaying(raw);
+      setNowPlaying(snapshot);
+      input.retarget(snapshot.app);
+    });
+    input.open();
     askNowPlaying('start');
-    // 主进程可能早就启动了辅助程序、手上已经有歌了。挂上监听后立刻问一次，
-    // 不然要等下一拍推送，刚切到「正在听」时卡片会先空着闪一下。
     askNowPlaying('ping');
-    return () => { stop(); askNowPlaying('stop'); };
-  }, [cabinet.lineMode]);
+    return () => {
+      unsubscribe();
+      input.close();
+      askNowPlaying('stop');
+    };
+  }, [ready, cabinet.lineMode, reconnect]);
   // 媒体库：主进程扫完推过来，合并进 cabinet.media。
   // 扫到的目录记在 mediaDirs 里（运行时状态），媒体条目本身进 cabinet 才能跨启动留住。
   useEffect(() => {
@@ -320,7 +323,7 @@ export default function App() {
   const shownOutgoing = cabinet.lineMode ? undefined : outgoing;
   // 标题必须跟着唱盘走：只让唱盘乘 lineMode 的话，外部音乐模式下没歌在放时，
   // 标题会显示 1 秒退场中的上一张，而唱盘已经空着了——两边对不上。
-  const titleRecord = shownOutgoing ?? current;
+  const titleRecord = cabinet.lineMode ? undefined : shownOutgoing ?? current;
   // 外部音乐模式下唱盘上转的是别的播放器正在放的那首：没有真唱片，就用封面和歌名拼一张
   const externalDisc: TurntableDisc | undefined = cabinet.lineMode && hasTrack(nowPlaying) ? { kind: 'external', info: nowPlaying } : undefined;
   // 外部音乐模式下唱片柜不显示音乐那一栏，所以「已选择」也只能算环境音。
@@ -428,24 +431,12 @@ export default function App() {
     };
   }, [cabinet.lineMode, cabinet.order, cabinet.records, status.currentId, status.musicPlaying, status.currentTime, status.duration, nowPlaying]);
 
-  /**
-   * 外部播放器换了一个（Apple Music → 网易云那种），SCK 那一路必须重新指目标。
-   *
-   * 不重指的结果是：界面已经显示新播放器的歌名，避让却还在跟上一个 App 的音量——
-   * 「放了歌但环境音不退让」。只在 SCK 模式下有意义；流模式设备是固定的，
-   * retarget 内部会直接返回，不会白起一路抓取。
-   */
-  useEffect(() => {
-    if (!cabinet.lineMode) return;
-    void line.current.retarget(nowPlaying.app);
-  }, [cabinet.lineMode, nowPlaying.app]);
-
   const artFor = (record: RecordItem) => pickSleeve(record.id, launchSeed);
   const selected = (record: RecordItem) => (record.category === 'music' ? cabinet.queue : cabinet.ambience).includes(record.id);
   // 「这一张在响吗」不能只看 status.playing：那是引擎级语义（任意一路在响就算），
   // 三张环境音坏了一张时它仍是 true，那张坏掉的封套照样转、队列里照样写「循环叠加」，
   // 用户会以为它在响、只是听不见。环境音这条按 ambientIds 逐张判。
-  const isPlaying = (record: RecordItem) => status.running && (record.category === 'music' ? status.musicPlaying && status.currentId === record.id : status.ambientIds.includes(record.id));
+  const isPlaying = (record: RecordItem) => status.running && (record.category === 'music' ? status.musicPlaying && status.currentId === record.id : !cabinet.muted.includes(record.id) && status.ambientIds.includes(record.assetId));
 
     /**
     * 所有改动都从这里过：先落盘，成功了才更新内存与播放器。
@@ -465,7 +456,11 @@ export default function App() {
   function goToPage(next: number) { setPage(clampPage(next, visible.length)); setFocusId(undefined); }
   function turnPage(direction: number) { goToPage(currentPage + direction); }
   // 导入后要翻到最后一页；这里重新算一遍过滤结果，避免用到本次渲染前的 visible。
-  function jumpToLastPage() { setPage(pageCount(cabinetRecords(cabinetRef.current, importType, query).length) - 1); setFocusId(undefined); }
+  function jumpToLastPage() {
+    setQuery('');
+    setPage(pageCount(cabinetRecords(cabinetRef.current, importType).length) - 1);
+    setFocusId(undefined);
+  }
   /**
    * 改一张唱片的元数据。
    *
@@ -477,67 +472,9 @@ export default function App() {
   function editRecord(id: string, changes: Partial<RecordItem>) {
     commit({ ...cabinetRef.current, records: cabinetRef.current.records.map(r => r.id === id ? { ...r, ...changes } : r) });
   }
-  /**
-   * 开关外部音乐模式。
-   *
-   * 「接入外部播放器」不等于「接上了虚拟声卡」：歌名、封面来自系统媒体会话，
-   * 跟声卡无关；声卡只决定**音频**能不能进来，也就是能不能做避让。
-   * 所以抓不到声卡时不再整体失败——模式照开、歌名照显示，只是没有避让。
-   * 反过来做的后果是：没装声卡的机器连「现在在放什么」都看不到，
-   * 而这条信息本来就拿得到。
-   *
-   * 关：断开流，回到本地唱片。
-   */
-  async function toggleLineMode(next: boolean) {
-    setLineError('');
-    setNoCable(false);
-    setLineHint('');
-    if (!next) {
-      line.current.close();
-      player.current?.detachLineIn();
-      // SCK 那条路没有流，detachLineIn 管不到它，得单独摘一次电平
-      player.current?.detachExternalLevel();
-      change({ lineMode: false });
-      return;
-    }
-    // 先把模式打开：订阅元数据这件事与音频来源无关，抓音频失败也不该把它拦下来。
-    change({ lineMode: true });
-    try {
-      const stream = await line.current.open(nowPlaying.app);
-      if (line.current.kind === 'native') {
-        /**
-         * 这条路没有流：声音由播放器直接放给扬声器，我们只借它的电平。
-         * 所以接的是「外部电平」而不是「外部流」，播放卡上的波形也走这一份。
-         */
-        player.current?.attachExternalLevel();
-        line.current.forwardTo(level => player.current?.setExternalLevel(level));
-      } else if (stream) {
-        player.current?.attachLineIn(stream);
-      }
-      // 成功也可能是「接上了但没声音」（mac 的 silent：两秒半内没见到非零字节）。
-      // 播放器暂停着的时候这是正常结果，所以不能算失败、不能弹提示；
-      // 但如果用户正在放歌还没声音，那就是权限没给——把话留在设置面板里。
-      if (line.current.lastReason) setLineHint(systemAudioHint(line.current.lastReason));
-    } catch (error) {
-      // 没接上只是「没有音频」，不是失败：歌名、封面来自系统媒体会话，与音频无关。
-      // 原因交给设置面板的状态行说，不再用 toast 说「接不上外部音乐」——那句话会误导。
-      //
-      // 三种去处，规则是「用户能不能自己解决」：
-      //   mac 的任何原因 → lineHint 一句具体的话（去设置开权限 / 重下安装包 / 就是没有）
-      //   可重试的失败   → lineError（那个位置带「再试一次」，重试真的可能成）
-      //   不可重试       → noCable（设备根本没装，重试必然再失败）
-      if (line.current.lastReason) setLineHint(systemAudioHint(line.current.lastReason));
-      else setLineError(isRetriable(error) ? lineInError(error) : '');
-      setNoCable(!line.current.lastReason && error instanceof Error && error.name === 'NotFoundError');
-    }
-    // 不用在这里 setFilter 把「音乐」改掉：渲染时 activeFilter 会把
-    // lineMode 下的 music 降级成 ambient（见那边的注释）。改 state 反而会
-    // 把用户原来的选择吃掉——他关掉外部模式后回不到音乐那一栏了。
-    // 打开外部音乐模式就等于「要听了」：环境音必须同时起来。
-    // 否则外部音乐在响、环境音静音，避让没有任何东西可以压，
-    // 用户只会觉得「避让没生效」。没接上声卡时也一样——那种情况下
-    // 环境音是这个模式里唯一还会出声的东西。
-    player.current?.startAmbientOnly();
+  function toggleLineMode(next: boolean) {
+    if (next && cabinetRef.current.lineMode) setReconnect(count => count + 1);
+    else change({ lineMode: next });
   }
     /** 开合唱片卡片。右侧详情读的是 focusId，跟开合是两件事——合上了也仍停在这张上。 */
   function toggleFlip(id: string) {
@@ -553,7 +490,11 @@ export default function App() {
   function choose(record: RecordItem) {
     try {
       const wasSelected = selected(record);
-      commit(toggleRecord(cabinetRef.current, record.id));
+      const before = cabinetRef.current;
+      const next = toggleRecord(before, record.id);
+      commit(next);
+      // 空柜先开外部模式时没有可播放的声部。首次加入后才启动，后续编辑尊重手动暂停。
+      if (next.lineMode && !before.ambience.length && next.ambience.length) player.current?.startAmbientOnly();
       setFocusId(record.id);
       if (!wasSelected) {
         setJustAdded({ id: record.id, token: (justAdded?.token ?? 0) + 1 });
@@ -638,33 +579,6 @@ export default function App() {
         if (!active) return;
         // 封面到位，界面已经能看了，这时才撤开屏，免得撤完再补一张张封面闪一下
         dismissSplash();
-        // 上次开着外部音乐模式就自动接回来。
-        // 抓不到声卡不再退回本地模式：模式（元数据）和音频是两件事，
-        // 没声卡时歌名照样能显示，退回本地反而把拿得到的信息也关掉了。
-        if (saved.lineMode) {
-          try {
-            const stream = await line.current.open(nowPlaying.app);
-            if (!active) { for (const track of stream?.getTracks() ?? []) track.stop(); return; }
-            if (line.current.kind === 'native') {
-              player.current?.attachExternalLevel();
-              line.current.forwardTo(level => player.current?.setExternalLevel(level));
-            } else if (stream) {
-              player.current?.attachLineIn(stream);
-            }
-            // 与 toggleLineMode 同一条规则：silent 也算接上了，只是把话留在面板里。
-            if (line.current.lastReason) setLineHint(systemAudioHint(line.current.lastReason));
-          } catch (error) {
-            // 没接上只是「没有音频」。原因写进设置面板，不再每次启动弹一句 toast：
-            // 没装声卡的机器每次开机都被提醒一遍，那是噪音，不是信息。
-            // 与 toggleLineMode 同一条规则：只有用户能自己解决的原因才占用错误块。
-            if (active) {
-              if (line.current.lastReason) setLineHint(systemAudioHint(line.current.lastReason));
-              else setLineError(isRetriable(error) ? lineInError(error) : '');
-              setNoCable(!line.current.lastReason && error instanceof Error && error.name === 'NotFoundError');
-            }
-          }
-          if (active) player.current?.startAmbientOnly();
-        }
       } catch (error) {
         // 走到这里说明连「读盘」这一步本身都炸了（比如存储驱动不可用）。
         // 界面照样要能用：开屏撤掉、ready 置真、给一句提示。收藏读失败是数据问题，
@@ -676,7 +590,7 @@ export default function App() {
         }
       }
     })();
-    return () => { active = false; line.current.close(); player.current?.dispose(); player.current = null; window.clearTimeout(justAddedTimer.current); window.clearTimeout(previewTimer.current); window.clearTimeout(confirmTimer.current); for (const url of urls.current.values()) URL.revokeObjectURL(url); urls.current.clear(); };
+    return () => { active = false; player.current?.dispose(); player.current = null; window.clearTimeout(justAddedTimer.current); window.clearTimeout(previewTimer.current); window.clearTimeout(confirmTimer.current); for (const url of urls.current.values()) URL.revokeObjectURL(url); urls.current.clear(); };
   }, []);
   useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(''), 6000); return () => clearTimeout(timer); }, [notice]);
   // Escape 走自己的关闭路径：dialog 的 cancel 事件不冒泡，React 的 onCancel 收不到，
@@ -694,8 +608,6 @@ export default function App() {
   }, [modal]);
   useEffect(() => {
     if (!sleepUntil) return;
-      // 80ms 一拍，只读播放器的实时电平给波形用。
-      // 不走 status：那是 200ms 推一次的节流数据，波形会一顿一顿。
     const tick = () => {
       const left = Math.max(0, Math.ceil((sleepUntil - Date.now()) / 1000));
       setRemaining(left);
@@ -703,11 +615,8 @@ export default function App() {
       player.current?.pause();
       setSleepUntil(0);
       notify('定时结束，晚安。');
-      // 定时到点是「该去睡了」，不光要停声音，还得把界面收回可预期的状态。
-      // 只停播放的话：人回来时可能看到一张还开着的弹窗、一个还铺满的全屏、
-      // 或者一个卡在半途的卡片——都不像「结束了」，得像「已经收好了」。
-      // 这里只管界面，不碰数据：编辑中的草稿、正在导入的进度都原样留着。
-      setModal(null);
+      // 编辑、导入中的状态由各自的弹窗持有。到点只收起可以安全重开的面板。
+      setModal(current => current === 'edit' || current === 'import' || busyRef.current ? current : null);
       setCardOpen(false);
       setView('cabinet');
       // 全屏由 MediaRoom 自己管（窗口 + 页面要一起退，见它的 toggleFullscreen）。
@@ -806,7 +715,11 @@ export default function App() {
     } catch (error) { notify(message(error)); } finally { busyRef.current = false; setBusy(''); }
   }
     /** 打开导入面板。清掉上一次的报告，否则用户会看到上一批的残留。 */
-  function openImport(type?: RecordType) { setReport([]); if (type) setImportType(type); setModal('import'); }
+  function openImport() {
+    setReport([]);
+    setImportType('ambient');
+    setModal('import');
+  }
   // 媒体库：把选中的目录移出。条目一起清掉，不然界面会留着一堆打不开的缩略图。
   function forgetMediaDir(dir: string) {
     const keep = cabinetRef.current.media.filter(item => !isInside(item.path, dir));
@@ -1041,7 +954,7 @@ export default function App() {
         </div>
         <div ref={shelfRef} className={`cabinet-layout ${!cabinet.records.length ? 'empty-cabinet-layout' : ''}`} data-motion={filterMotion.phase} style={{ '--wipe-x': `${shelfWipe.x}px`, '--wipe-y': `${shelfWipe.y}px`, '--wipe-r': `${shelfWipe.r}px` } as CSSProperties}>
           <section className="cabinet" aria-label="我的唱片柜"><div className="cabinet-corners"><i /><i /><i /><i /></div>
-            {!cabinet.records.length ? <div className="empty-cabinet"><div className="empty-art"><Sleeve playing={false} preview /></div><span className="shelf-line" /><div className="empty-copy"><h2>唱片柜还是空的</h2><button className="primary-button" disabled={!ready || !!busy} onClick={() => openImport()}><Plus size={14} />放入第一张唱片</button></div></div> : <>
+            {!cabinet.records.length ? <div className="empty-cabinet"><div className="empty-art"><Sleeve playing={false} preview /></div><span className="shelf-line" /><div className="empty-copy"><h2>唱片柜还是空的</h2><button className="primary-button" disabled={!ready || !!busy} onClick={openImport}><Plus size={14} />放入第一张唱片</button></div></div> : <>
               <div className="shelf-label"><span>{activeFilter === 'ambient' ? '此刻的环境音' : '此刻的声音'}</span><span><RollNumber value={visible.length} minDigits={2} /></span></div>
 
               <ul className="record-grid">
@@ -1075,15 +988,20 @@ export default function App() {
               {!visible.length && <div className="no-results">
                 <Disc3 size={28} />
                 <p>{query ? '还没有找到这张唱片。' : activeFilter === 'selected' ? '把喜欢的声音，加入此刻。' : '这一格，等一个新的声音。'}</p>
-                {activeFilter === 'selected' && !query ? <>
-                  <small>在音乐和环境音中点击 ＋，就会出现在这里。</small>
+                {activeFilter === 'selected' && !query ? (
                   <div className="selection-links">
-                    <button className="text-button" onClick={event => selectFilter('music', event.currentTarget)}>挑选音乐<ArrowRight size={12} /></button>
-                    <button className="text-button" onClick={event => selectFilter('ambient', event.currentTarget)}>挑选环境音 <ArrowRight size={12} /></button>
+                    {!cabinet.lineMode && (
+                      <button className="text-button" onClick={event => selectFilter('music', event.currentTarget)}>
+                        挑选音乐 <ArrowRight size={12} />
+                      </button>
+                    )}
+                    <button className="text-button" onClick={event => selectFilter('ambient', event.currentTarget)}>
+                      挑选环境音 <ArrowRight size={12} />
+                    </button>
                   </div>
-                </> : <button className="text-button" onClick={() => openImport(activeFilter === 'ambient' ? 'ambient' : 'music')}>收藏本地音频 <Plus size={12} /></button>}
+                ) : <button className="text-button" onClick={openImport}>收藏本地音频 <Plus size={12} /></button>}
               </div>}
-              <button className="add-to-shelf" disabled={!ready || !!busy} onClick={() => openImport(activeFilter === 'ambient' ? 'ambient' : 'music')}><Plus size={15} /><span>再收藏一个声音</span></button>
+              <button className="add-to-shelf" disabled={!ready || !!busy} onClick={openImport}><Plus size={15} /><span>再收藏一个声音</span></button>
             </>}
             <div className="cabinet-base"><span>R / A</span><span>HANDLE WITH FEELING.</span><i /></div>
           </section>
@@ -1108,7 +1026,7 @@ export default function App() {
         status={status}
         externalDisc={externalDisc}
         shownOutgoing={shownOutgoing}
-        current={current}
+        current={cabinet.lineMode ? undefined : current}
         focused={focused}
         titleRecord={titleRecord}
         coverFor={coverFor}
@@ -1158,6 +1076,9 @@ export default function App() {
         ambientOn={status.running && status.ambientOn}
         musicReady={!!cabinet.queue.length}
         lineMode={cabinet.lineMode}
+        externalApp={line.kind === 'native' ? line.app : undefined}
+        receiving={line.receiving}
+        canControl={!cabinet.lineMode || hasTrack(nowPlaying)}
         order={cabinet.order}
         master={cabinet.master}
         onClose={() => setCardOpen(false)}
@@ -1171,7 +1092,7 @@ export default function App() {
         onMaster={value => change({ master: value })}
       />
       <dialog ref={modalRef} className="modal" data-motion={dialogMotion.phase} aria-labelledby="modal-title" onClick={e => { if (e.target === modalRef.current && !busy) setModal(null); }}><div className="modal-content" inert={dialogMotion.phase === 'exit'}><button className="modal-close icon-button" aria-label="关闭窗口" disabled={!!busy} onClick={() => setModal(null)}><X size={18} /></button>
-      {shownModal === 'import' && <ImportModal importType={importType} busy={busy} ready={ready} report={report} onType={setImportType} onFiles={() => filesInput.current?.click()} onFolder={() => folderInput.current?.click()} />}
+      {shownModal === 'import' && <ImportModal ambientOnly={cabinet.lineMode} importType={importType} busy={busy} ready={ready} report={report} onType={setImportType} onFiles={() => filesInput.current?.click()} onFolder={() => folderInput.current?.click()} />}
       {shownModal === 'edit' && focused && <EditModal
         record={focused}
         draft={draft}
@@ -1198,9 +1119,7 @@ export default function App() {
         cabinet={cabinet}
         busy={busy}
         background={background}
-        lineError={lineError}
-        noCable={noCable}
-        lineHint={lineHint}
+        line={line}
         status={status}
         nowPlaying={nowPlaying}
         sleepUntil={sleepUntil}
@@ -1208,7 +1127,7 @@ export default function App() {
         imageInput={imageInput}
         onChange={change}
         onClearBackground={() => void clearBackground()}
-        onToggleLineMode={next => void toggleLineMode(next)}
+        onToggleLineMode={toggleLineMode}
         onClearCoverCache={() => void clearCoverCache()}
         onSetSleep={raw => setSleepUntil(Number(raw) ? Date.now() + Number(raw) * 60000 : 0)}
       />}

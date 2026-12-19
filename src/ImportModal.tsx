@@ -7,7 +7,8 @@ import type { RecordType } from './records';
  * 两种类型放在最上面而不是做成两个入口，因为「我这次收的是什么」决定了
  * 后面的播放行为（音乐排顺序、环境音叠加），选错要回头删掉重收。
  */
-export default function ImportModal({ importType, busy, ready, report, onType, onFiles, onFolder }: {
+export default function ImportModal({ ambientOnly, importType, busy, ready, report, onType, onFiles, onFolder }: {
+  ambientOnly: boolean;
   importType: RecordType;
   busy: string;
   ready: boolean;
@@ -18,8 +19,8 @@ export default function ImportModal({ importType, busy, ready, report, onType, o
 }) {
   return (
     <>
-      <h2 id="modal-title">收藏声音</h2>
-      <div className="import-types">
+      <h2 id="modal-title">{ambientOnly ? '收藏环境音' : '收藏声音'}</h2>
+      {!ambientOnly && <div className="import-types">
         <button className={importType === 'music' ? 'selected' : ''} disabled={!!busy} onClick={() => onType('music')}>
           <Music2 size={22} />
           <strong>音乐唱片</strong>
@@ -32,7 +33,7 @@ export default function ImportModal({ importType, busy, ready, report, onType, o
           <small>多路循环，一起流动</small>
           {importType === 'ambient' && <Check size={12} />}
         </button>
-      </div>
+      </div>}
       <button className="primary-button full-width" disabled={!!busy || !ready} onClick={onFiles}>
         {busy ? <LoaderCircle size={15} className="loading-spin" /> : <ArrowDownToLine size={15} />}
         {busy || '选择本地音频'}

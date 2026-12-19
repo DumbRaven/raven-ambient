@@ -1,9 +1,7 @@
 /**
  * 桌面放映窗的入口。整个窗口只画一件事：放映台本身。
  *
- * 它和主窗口是两个渲染进程，拿不到那边的 React 状态，所以走 desktop-bridge.ts
- * 那一套「主进程搬东西」的路子：先把 window 上的快照画出来，之后主进程每
- * 一段时间推一份新的过来就重画。
+ * 它和主窗口是两个渲染进程。订阅快照时主进程补发当前画面，之后只推变化。
  *
  * 为什么不复用 MediaRoom：那个组件里有格子、工具栏、添加菜单、配色面板……
  * 桌面窗一个都不要，而且它自带一层「这一页是不是显示着」的状态管理。
@@ -17,7 +15,7 @@ import './skin-bold.css';
 import './desktop.css';
 import TemplateStage from './TemplateStage';
 import LayerStack from './LayerStack';
-import { installStageDrain, installStagePaint, sendStageCommand, type StageSnapshot } from './desktop-bridge';
+import { desktopItem, installStageDrain, installStagePaint, sendStageCommand, type StageSnapshot } from './desktop-bridge';
 
 function DesktopStage() {
   const [snapshot, setSnapshot] = useState<StageSnapshot | null>(null);
@@ -26,7 +24,7 @@ function DesktopStage() {
   // 主进程推快照过来。先注册再等第一份：晚于第一份注册就会永远停在空台面上。
   useEffect(() => installStagePaint(next => setSnapshot(next)), []);
 
-  // 桌面窗上按下的东西攒进队列，主进程定时来取。
+  // 无 preload 时由主进程轮询动作队列。
   useEffect(() => {
     installStageDrain();
   }, []);
@@ -35,16 +33,15 @@ function DesktopStage() {
   const prevTrack = useCallback(() => sendStageCommand({ type: 'prev' }), []);
   const nextTrack = useCallback(() => sendStageCommand({ type: 'next' }), []);
 
-  // 快照还没到的那一两百毫秒里是一块纯背景色，不放任何占位文字——
-  // 这个窗口是从主界面「放到桌面」开出来的，用户已经知道自己点了什么。
-  if (!snapshot || !snapshot.item) return <div className="desktop-stage desktop-stage-blank" />;
+  const item = snapshot && desktopItem(snapshot);
+  if (!snapshot || !item) return <div className="desktop-stage desktop-stage-blank" />;
 
   return (
     <section className="media-room is-expanded desktop-stage" data-chrome="hidden" aria-label="桌面放映">
-      <div className="media-theater" data-kind={snapshot.item.kind} data-template={snapshot.template}>
+      <div className="media-theater" data-kind={item.kind} data-template={snapshot.template}>
         <div className="theater-screen">
           <TemplateStage
-            item={snapshot.item}
+            item={item}
             template={snapshot.template}
             videoRef={screen}
             onPlayState={() => { /* 桌面窗没有播放按钮，播放状态由主窗口管 */ }}

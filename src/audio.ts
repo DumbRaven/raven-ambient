@@ -8,7 +8,7 @@ type Voice = { source: AudioBufferSourceNode; gain: GainNode; duck: GainNode; fi
 type Deck = { el: HTMLAudioElement; gain: GainNode; level: number; url?: string; owner?: number };
 export type AudioStatus = { playing: boolean; musicPlaying: boolean; ducked: boolean; level: number; currentTime: number; duration: number; lineInput: number; lineLive: boolean; ambientIds: string[] };
 /**
- * ScreenCaptureKit 那一路的判定门限。
+ * 两端原生电平的判定门限。
  *
  * 不用 lineFloor 那套自适应：抓的是某个 App 的音轨，静音时就是零帧（实测），
  * 没有回环底噪可校准。
@@ -65,20 +65,21 @@ export class AmbientEngine {
   private samples?: Float32Array<ArrayBuffer>;
   private decks: Deck[] = [];
   private activeDeck = 0;
-  /** 外部音乐（虚拟声卡抓来的那一股声音），和音乐走同一条音量链。 */
+  /** 兼容的虚拟声卡输入和本地音乐共用音乐音量。 */
   private lineGain?: GainNode;
   private lineAnalyser?: AnalyserNode;
   private lineSamples?: Float32Array<ArrayBuffer>;
   private lineSource?: MediaStreamAudioSourceNode;
   private lineLevel = 0;
   /**
-   * SCK 模式下的外部电平（原始 RMS，不是 0~1 的显示值）。
+   * 原生模式下的外部电平（原始 RMS，不是 0~1 的显示值）。
    *
    * 和 lineSource 是互斥的两条路：有流就没有这个，有这个就没有流。
    * 分成两份而不是统一一个字段，是因为量纲来源不同（一份自己算、一份主进程推），
    * 混在一起排查时会分不清「没声音」和「没收到消息」。
    */
   private extRms = 0;
+  private externalAt = 0;
   private extLive = false;
   /** 每拍测到的原始 RMS，给界面画波形。status 是节流后给 React 的，不够新。 */
   private live = 0;
@@ -213,14 +214,15 @@ export class AmbientEngine {
    * 接上外部音乐（虚拟声卡抓来的流）。它和本地音乐共用音乐音量与避让分析，
    * 所以接上之后避让会自动按「外部音乐有多响」来压环境音。
    */
-  attachLineIn(stream: MediaStream) {
+  attachLineIn(stream: MediaStream, monitor = true) {
     this.init();
     // 只在真的要换流时断开旧的，别每次接流都把正在跑的环境音重启一遍
     if (this.lineSource) this.detachLineIn();
     // 用户没播过本地音乐时 AudioContext 可能还挂着 suspended，抓进来的流不会出声
     void this.ctx!.resume().catch(() => undefined);
     this.lineSource = this.ctx!.createMediaStreamSource(stream);
-    this.lineSource.connect(this.lineGain!);
+    // 只有虚拟声卡需要回放。系统输出的副本只做分析，避免叠音。
+    if (monitor) this.lineSource.connect(this.lineGain!);
     this.lineSource.connect(this.lineAnalyser!);
     /**
      * 设备被拔掉、或者被别的程序抢走时，track 会自己走到 ended，
@@ -254,7 +256,7 @@ export class AmbientEngine {
   }
 
   /**
-   * 接上外部电平（SCK 模式）。
+   * 接上外部电平（原生模式）。
    *
    * 与 attachLineIn 的区别：这里没有流、不进音频图。外部音乐本来就由别的 App
    * 直接放给扬声器，我们只借它的音量数字做避让判断，所以不重复出声、也不回环。
@@ -268,6 +270,8 @@ export class AmbientEngine {
 
   /** 主进程推来的电平。非有限值按 0 处理，别让一个 NaN 把包络永久粘住。 */
   setExternalLevel(level: number) {
+    if (!this.extLive) return;
+    this.externalAt = performance.now();
     this.extRms = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
     // 这里不主动 tick：主进程 90ms 推一次，tick 自己按 80ms 跑着，足够了。
     // 主动 tick 只会把 emit 的节流撑爆，反而更卡。
@@ -293,7 +297,7 @@ export class AmbientEngine {
   /**
    * 200ms 一拍：量电平、算避让、推状态。
    *
-   * 电平取的是**用户此刻真正听到的主导声音**——接了外部音乐就以虚拟声卡那一路为准，
+   * 电平取的是**用户此刻真正听到的主导声音**——接了外部音乐就以外部电平为准，
    * 否则用本地音乐。避让要跟的是「音乐有多响」，不是固定的某一路。
    * 真正每帧都要的波形不走这里，走 liveLevel getter。
    */
@@ -307,7 +311,8 @@ export class AmbientEngine {
       this.lineAnalyser.getFloatTimeDomainData(this.lineSamples);
       lineRms = Math.sqrt(this.lineSamples.reduce((sum, n) => sum + n * n, 0) / this.lineSamples.length);
     }
-    // SCK 那条路没有音频图，电平是主进程推来的；这里统一成「外部音乐的 RMS」
+    // 主进程异常中断时也要放开避让，防止最后一帧响度一直留在包络里。
+    if (this.extLive && this.extRms && performance.now() - this.externalAt > 1800) this.extRms = 0;
     const extRms = this.lineSource ? lineRms : this.extRms;
     const external = !!this.lineSource || this.extLive;
     this.lineLevel = Math.min(1, extRms * 5);
@@ -343,7 +348,7 @@ export class AmbientEngine {
       /**
        * 门限分三种情形，别合并：
        *   回环（虚拟声卡 / tap）—— 跟校准出来的 lineFloor，底噪随机器状态变
-       *   SCK —— 固定门限，实测静音是零帧、有声至少 0.018 RMS，中间空档很宽
+       *   原生电平 —— 固定门限，实测静音是零帧、有声至少 0.018 RMS，中间空档很宽
        *   本地音乐 —— 用封面自带的手感 profile
        */
       const tuned = this.lineSource
@@ -359,7 +364,7 @@ export class AmbientEngine {
     const ducked = deepest > 0.02;
     this.status.ducked = ducked;
     this.status.level = Math.min(1, rms * 5);
-    // 波形用的是「原始 RMS」，不是被撑大过的那份。外部音乐模式下 rms 已经是虚拟声卡的读数。
+    // 波形用的是「原始 RMS」，不是被撑大过的那份。外部模式下 rms 来自当前采集源。
     this.live = rms;
     this.status.currentTime = this.music?.currentTime ?? 0;
     this.status.duration = Number.isFinite(this.music?.duration) ? this.music!.duration : 0;

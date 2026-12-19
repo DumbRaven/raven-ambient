@@ -280,7 +280,7 @@
 
 /* ==========================================================================
    外部音乐模式（第十二批）
-   开关 + 写死的 CABLE 设备 + 独立音量 + 避让状态。
+   按当前音频来源显示独立音量及避让状态。
    原来的设备下拉不再出现，因为设备是程序自己按名字找的。
    ========================================================================== */
 
@@ -386,7 +386,15 @@
   color: var(--bold-ink);
 }
 
-/* 环境音队列：没有「正在播这一首」，所以标题是静态文本，序号换成圈数 */
+.line-volume-note, .line-volume-connect { display: block; margin-top: 12px; font-size: 11px; }
+.line-volume-note { color: var(--bold-muted); }
+.line-volume > span { max-width: 48%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.play-card .line-volume > span,
+.play-card .line-volume > small,
+.play-card .line-volume-note,
+.play-card .line-volume-connect { color: var(--bold-on-dark); }
+
+/* 环境音队列：多路叠加，所以标题是静态文本，序号换成圈数 */
 .music-queue.ambient-queue li { border-bottom: 1px solid var(--bold-line); }
 
 .queue-title.static {

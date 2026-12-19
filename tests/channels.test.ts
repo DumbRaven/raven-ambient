@@ -23,22 +23,22 @@ function names(constant: string): string[] {
 const SEND = names('SEND');
 const RECEIVE = names('RECEIVE');
 
-test('页面能发的通道：十三个，一个不多', () => {
+test('页面发送通道与主进程约定一致', () => {
   // 检查更新占两条：update:check 发「请你查一下」，update:open 发「去下载」。
   // 后者不带参数——要打开的地址由主进程自己缓存，页面给的一律丢掉。
   //
-  // mac 系统音频占四条：老的 tap:start / tap:stop（Core Audio 子进程），
-  // 新的 line:watch / line:stop（ScreenCaptureKit 按 App 抓）。
-  // Windows 上都不存在——那边页面自己 getUserMedia 拿虚拟声卡，不需要主进程帮忙。
+  // line 通道由两端共用，tap 仅用于旧版 Mac 兼容路径。
   assert.deepEqual(SEND, [
     'focus:action',
     'line:stop',
+    'line:volume',
     'line:watch',
     'media:request',
     'mic:ask',
     'now:action',
     'power:hold',
     'stage:command',
+    'stage:ready',
     'stage:snapshot',
     'tap:start',
     'tap:stop',
@@ -47,12 +47,13 @@ test('页面能发的通道：十三个，一个不多', () => {
   ]);
 });
 
-test('主进程能推的通道：十二个，一个不多', () => {
+test('主进程推送通道与页面约定一致', () => {
   assert.deepEqual(RECEIVE, [
     'focus:press',
     'focus:snapshot',
     'line:level',
     'line:state',
+    'line:volume-result',
     'media:message',
     'mic:result',
     'now:snapshot',
@@ -76,9 +77,9 @@ test('收和发是两份名单，互不通用', () => {
   }
 });
 
-test('两条转发通道的收发名字必须成对存在，不许只剩一半', () => {
+test('转发与音量请求的收发通道必须成对存在', () => {
   // 只改一侧就会退回「点一次跳两首」或者「点了没反应」，两种都很隐蔽。
-  const pairs = [['stage:command', 'stage:press'], ['focus:action', 'focus:press']];
+  const pairs = [['stage:command', 'stage:press'], ['focus:action', 'focus:press'], ['line:volume', 'line:volume-result']];
   for (const [out, back] of pairs) {
     assert.ok(SEND.includes(out), `页面发不出去 ${out}`);
     assert.ok(RECEIVE.includes(back), `页面收不到 ${back}`);

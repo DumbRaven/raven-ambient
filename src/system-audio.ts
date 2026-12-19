@@ -1,15 +1,4 @@
-/**
- * macOS 上「外部音乐」的音频来源。
- *
- * Windows 那边是虚拟声卡（用户装 VB-Cable，页面 getUserMedia 拿到）；
- * macOS 上没有等价的免费虚拟声卡，走的是内置的 Core Audio tap 子进程
- * （见 electron/audio-tap.cjs），字节流由主进程推给页面，这里拼成 MediaStream。
- *
- * 之所以单独一个模块而不是塞进 line-in.ts：line-in 讲的是「输入设备」，
- * 这里的 mac 这条路**没有设备**——它不经过任何声卡。硬塞进去会让
- * `findCable` / `listInputs` 那些东西在 mac 上变成一堆没意义的死代码。
- */
-
+/** 仅在 Mac 原生按应用采集不可用时兼容旧版 Core Audio tap。 */
 import { listenTap, startTap, stopTap } from './audio-tap-bridge.ts';
 import { TapStream, type TapMessage } from './audio-tap.ts';
 
@@ -57,7 +46,7 @@ function reasonOf(state: string): TapReason {
  * 返回失败而不是抛异常：调用方（LineIn.open）要按原因决定显示哪句话，
  * 而「用户没给权限」和「程序坏了」是两件事，用异常类型区分不如显式返回清楚。
  */
-export function openSystemAudio(): Promise<TapResult> {
+export function openSystemAudio(signal: AbortSignal, onLost: (reason: TapReason) => void): Promise<TapResult> {
   return new Promise<TapResult>(resolve => {
     const tap = new TapStream();
     const stream = tap.open();
@@ -73,14 +62,25 @@ export function openSystemAudio(): Promise<TapResult> {
     let timer: number | undefined;
     let off: (() => void) | undefined;
 
+    const disconnect = () => {
+      if (!off) return;
+      off();
+      off = undefined;
+      tap.close();
+      stopTap();
+    };
     const finish = (result: TapResult) => {
       if (settled) return;
       settled = true;
       if (timer !== undefined) window.clearTimeout(timer);
-      off?.();
-      if (!result.ok) tap.close();
+      if (!result.ok) disconnect();
       resolve(result);
     };
+
+    signal.addEventListener('abort', () => {
+      if (settled) disconnect();
+      else finish({ ok: false, reason: 'error', detail: '已取消' });
+    }, { once: true });
 
     timer = window.setTimeout(() => {
       finish({ ok: false, reason: 'error', detail: '系统音频没有响应' });
@@ -98,7 +98,10 @@ export function openSystemAudio(): Promise<TapResult> {
       // 让上层在设置面板里说一句「如果播放器正在播放仍然没声音，去开权限」。
       // 这里**不能**当成失败——播放器暂停着的时候，静音才是正确结果。
       if (message.state === 'silent') { finish({ ok: true, stream, silent: true }); return; }
-      finish({ ok: false, reason: reasonOf(message.state), detail: message.reason });
+      if (settled) {
+        disconnect();
+        onLost(reasonOf(message.state));
+      } else finish({ ok: false, reason: reasonOf(message.state), detail: message.reason });
     });
 
     if (!startTap()) {
@@ -106,16 +109,10 @@ export function openSystemAudio(): Promise<TapResult> {
       return;
     }
 
-    // 轨道 ended 时（用户关开关、主进程退出）把订阅摘掉，否则每开一次攒一个监听。
     stream.getAudioTracks().forEach(track => {
-      track.addEventListener('ended', () => { off?.(); stopTap(); }, { once: true });
+      track.addEventListener('ended', disconnect, { once: true });
     });
   });
-}
-
-/** 关掉抓取。轨道 ended 时会自己调一次，这里是给「用户关开关」用的显式入口。 */
-export function closeSystemAudio(): void {
-  stopTap();
 }
 
 /**
@@ -137,7 +134,7 @@ export function systemAudioHint(reason: TapReason): string {
   // 那一节里本程序那一行；下面「仅系统录音」两条是给旧版 AudioTap 用的，开了
   // 也抓不到（SCK 要的是屏幕录制那一类授权）。写成「仅系统录音」会把人引错地方。
   if (reason === 'denied') {
-    return '还没拿到系统音频的录制权限。打开「系统设置 → 隐私与安全性 → 录屏与系统录音」，在「屏幕与系统录音」那一节把本程序的开关打开。';
+    return '请在「系统设置 → 隐私与安全性 → 录屏与系统录音 → 屏幕与系统录音」打开 Raven Ambient，再重启应用。';
   }
   if (reason === 'silent') {
     return '接上了，但还没听到声音。如果播放器正在播放，去「系统设置 → 隐私与安全性 → 录屏与系统录音」的「屏幕与系统录音」一节把本程序的开关打开。';

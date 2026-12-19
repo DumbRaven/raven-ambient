@@ -4,43 +4,34 @@
 // 都是长驻子进程往 stdout 每行写一个 JSON，主进程读行、解析、推给页面。
 // 所以 now-playing.cjs 只负责调度，平台差异全收在这个文件里。
 //
-// 为什么需要 media-control 这一层：
-// macOS 的系统级「别的应用在放什么」只有私有的 MediaRemote.framework 能问，
-// 而 macOS 15.4 起 Apple 把它收紧成「只有 bundle id 以 com.apple.* 开头的进程
-// 才能调」。Electron 应用不满足，直接调会被拒。media-control 的做法是把调用
-// 塞进 /usr/bin/perl（bundle id 是 com.apple.perl）里跑，再把结果递出来。
-//
-// **这条依赖随时可能失效**：它靠的是系统的一个实现细节，Apple 补掉之后
-// media-control 会先报错。所以这里的失败一律当成「没有外部音乐」静默处理，
-// 绝不影响播放器本身的任何功能。
+// 元数据独立于音频电平。识别组件重启时先撤回上一首快照，避免继续显示旧封面。
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-/**
- * GUI 启动的 app 拿不到终端里的 PATH（通常只有 /usr/bin:/bin:/usr/sbin:/sbin），
- * 所以 brew 装在 /opt/homebrew/bin 下的东西必须写绝对路径去找。
- * 这是 macOS 上最常见的一个「终端里好好的，双击打开就说找不到命令」。
- */
-const TOOL_CANDIDATES = [
-  '/opt/homebrew/bin/media-control', // Apple Silicon 的 brew 默认位置
-  '/usr/local/bin/media-control',    // Intel Mac / 旧 brew
-  '/opt/local/bin/media-control',    // MacPorts
-  // 没装 brew 的机器上，用户自己下载二进制放到 ~/.local/bin 是最可能的去处。
-  // 少了这一条，toolPath() 会返回空串、start() 直接 false，整个外部音乐静默失效——
-  // 症状是「明明装好了、命令行能跑，应用里就是不给显示」。
-  path.join(os.homedir(), '.local', 'bin', 'media-control'),
-];
-
-/** 找 media-control 的绝对路径。找不到返回空串，调用方据此降级。 */
-function toolPath() {
-  for (const file of TOOL_CANDIDATES) {
-    try {
-      if (fs.existsSync(file)) return file;
-    } catch { /* 权限问题也当作没有 */ }
+// 官方 arm64_sequoia 包里的 Framework 最低系统为 macOS 15（Darwin 24）。
+// 旧系统或内置组件故障时，保留用户已安装的兼容版。Finder 启动时不能依赖 PATH。
+function availableTools() {
+  const candidates = [
+    '/opt/homebrew/bin/media-control',
+    '/usr/local/bin/media-control',
+    '/opt/local/bin/media-control',
+    path.join(os.homedir(), '.local', 'bin', 'media-control'),
+  ];
+  if (process.resourcesPath && process.arch === 'arm64' && Number(os.release().split('.')[0]) >= 24) {
+    candidates.unshift(path.join(process.resourcesPath, 'media-control', 'bin', 'media-control'));
   }
-  return '';
+  return candidates.filter(file => {
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      return fs.statSync(file).isFile();
+    } catch { return false; }
+  });
+}
+
+function toolPath() {
+  return availableTools()[0] || '';
 }
 
 /** 一次快照的初始态，字段与 Windows 侧、与 src/now-playing.ts 完全一致。 */
@@ -106,6 +97,9 @@ class MacBackend {
   constructor() {
     /** 长驻的 stream 进程。null 表示没起来。 */
     this.child = null;
+    this.tool = '';
+    this.retry = null;
+    this.failures = 0;
     this.buffer = '';
     /** 上一次推出去的快照里那几个「换歌才会变」的字段，用来跳过重复推送。 */
     this.signature = '';
@@ -123,36 +117,48 @@ class MacBackend {
     this.emit = null;
   }
 
-  /**
-   * 起长驻进程。返回 false 表示这次用不了（没装、启动失败），
-   * 调用方会退回「没有外部音乐」而不是报错。
-   */
   start(emit) {
     this.emit = emit;
-    if (this.child) return true;
-    const tool = toolPath();
-    if (!tool) return false;
-
+    if (this.child || this.retry) return true;
+    const tools = availableTools();
+    if (!tools.length) return false;
+    this.tool = tools[this.failures % tools.length];
+    let child;
     try {
-      // --no-diff：每行都给全量字段，省得自己维护「哪些字段这次没变」。
-      // --debounce：播放器切歌时会连着吐好几条，200ms 内合并成一条。
-      this.child = spawn(tool, ['stream', '--no-diff', '--debounce=200'], {
-        stdio: ['ignore', 'pipe', 'pipe'],
+      // 全量字段便于重连后恢复，切歌时合并 200ms 内的连续通知。
+      child = spawn(this.tool, ['stream', '--no-diff', '--debounce=200'], {
+        stdio: ['ignore', 'pipe', 'ignore'],
       });
     } catch {
-      this.child = null;
+      this.reconnect();
       return false;
     }
-
-    this.child.stdout.setEncoding('utf8');
-    this.child.stdout.on('data', (chunk) => this.consume(chunk));
-    // 子进程挂了就安静地当成「没有外部音乐」，不影响主程序。
-    this.child.on('error', () => this.stop());
-    this.child.on('exit', () => { this.child = null; });
-    // stderr 直接丢掉：media-control 在系统版本不兼容时会往这里写诊断信息，
-    // 那些内容对用户没有意义，但如果不消费管道，写满了会让子进程阻塞。
-    this.child.stderr.on('data', () => undefined);
+    this.child = child;
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      if (this.child === child) this.consume(chunk);
+    });
+    // 关开关后旧进程的 exit 仍会到达，必须按实例认领。
+    const disconnected = () => {
+      if (this.child !== child) return;
+      this.child = null;
+      this.reconnect();
+    };
+    child.once('error', disconnected);
+    child.once('exit', disconnected);
     return true;
+  }
+
+  reconnect() {
+    this.resetSnapshot();
+    this.failures++;
+    const delay = Math.min(30000, this.failures * 1500);
+    this.retry = setTimeout(() => {
+      this.retry = null;
+      if (this.emit) this.start(this.emit);
+    }, delay);
+    this.retry.unref?.();
+    this.emit?.({ ...parseLine('{}'), metadataError: 'unavailable' });
   }
 
   consume(chunk) {
@@ -162,8 +168,10 @@ class MacBackend {
       const line = this.buffer.slice(0, index).trim();
       this.buffer = this.buffer.slice(index + 1);
       if (!line) continue;
-      const payload = parseLine(line);
+      // stream 用 JSON null 表示会话撤销，不能把上一首歌留在唱盘上。
+      const payload = parseLine(line === 'null' ? '{}' : line);
       if (!payload) continue;
+      this.failures = 0;
 
       // 封面留底：同一条消息反复推时，后面几条可能不带 artwork。
       // 同一首歌里「有封面」不能被后一条「没封面」抹掉（那会让唱盘中心闪一下变空）。
@@ -207,7 +215,7 @@ class MacBackend {
   send(action) {
     const command = ACTIONS[action];
     if (!command) return false;
-    const tool = toolPath();
+    const tool = this.child && this.tool;
     if (!tool) return false;
     try {
       const child = spawn(tool, [command], { stdio: 'ignore' });
@@ -220,11 +228,20 @@ class MacBackend {
   }
 
   stop() {
+    clearTimeout(this.retry);
+    this.retry = null;
+    this.failures = 0;
+    this.emit = null;
+    this.tool = '';
     if (this.child) {
       const child = this.child;
       this.child = null;
       try { child.kill(); } catch { /* 已经退了 */ }
     }
+    this.resetSnapshot();
+  }
+
+  resetSnapshot() {
     this.buffer = '';
     this.signature = '';
     // 停掉时把封面底也丢掉：下次重新起来应当按当前这首歌重新等封面，

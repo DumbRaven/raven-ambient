@@ -1,7 +1,4 @@
-// 放映：一块常驻的播放台 + 下面的格子。
-//
-// 点格子不会弹窗，而是把那一件换到上面的播放台里——放映是「一直看着」的动作，
-// 弹层会打断这件事，而且弹层里能做的（暂停、换下一件）在播放台上都能做。
+// 放映：播放台常驻，点相集里的票根预览，撕下存根或按回车后才换片。
 //
 // 视频缩略图不能用 Wallpaper Engine 的 preview.jpg：那个是正方形缩略图
 // （实测 178 件里 1024×1024 / 192×192 / 224×224 各种正方形），跟壁纸本身的比例无关，
@@ -11,7 +8,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ChevronLeft, ChevronRight, FilePlus2, FolderOpen, ImageIcon, Pause, Play, RefreshCw, Sparkles, X } from 'lucide-react';
 import { setDesktopStage, setWindowFullscreen } from './media';
 import { afterResize as afterResizeWait, canToggle } from './fullscreen-timing';
-import { listenStageClosed, listenStageCommand, publishStage, type StageSnapshot } from './desktop-bridge';
+import { BLANK_ITEM, listenStageClosed, listenStageCommand, publishStage, type StageSnapshot } from './desktop-bridge';
 import TemplateStage, { type StageAmbience, type StageDisc, type StageFocus, type StageNow } from './TemplateStage';
 import { readTone, toneHint, toneKey, writeTone, type ToneSetting } from './tone-setting';
 import { nextStoneStyle } from './marble.ts';
@@ -83,15 +80,6 @@ type Props = {
   onPrevTrack?: () => void;
   onNextTrack?: () => void;
 };
-
-/**
- * 库空着时台面上用的占位画面。
- *
- * 不用真图片：那张图要么得随包发一个资源，要么得内联一段 base64，
- * 两条路都让「只是想看看版式长什么样」变成一件有成本的事。
- * 交给 CSS 画一块渐变就够了（见 .tpl-blank）。
- */
-const BLANK_ITEM: MediaItem = { id: 'blank', kind: 'image', path: '', name: '', size: 0 };
 
 /** 「从本地添加」弹出来的两个选项。 */
 const ADD_CHOICES = [
@@ -180,8 +168,7 @@ export default function MediaRoom({ items, dirs, active, onPick, onPickFiles, on
   // 而不是收藏——这是「怎么看」的偏好，不该触发一次写盘。
   //
   // 以前这里是两份（叠加元素 + 组件），用户 m12005 问能不能一套——能，
-  // 所以现在只有 `layers` 一份，四个版式共用。皮肤差别在渲染层（LayerStack），
-  // 存档差别在两份旧键的搬家（readLayers 的第三、四个参数）。
+  // 三套版式共用一份图层。LayerStack 负责皮肤，readLayers 兼容两份旧存档。
   const [layers, setLayers] = useState<LayerList>(() =>
     readLayers(
       readRaw(layersKey),
@@ -203,7 +190,6 @@ export default function MediaRoom({ items, dirs, active, onPick, onPickFiles, on
   /* 与 onDesktop 同步的一份 ref：toggleDesktop 里要读「现在是不是开着」，
      但那个值不能从 setState 的 updater 里取（见 toggleDesktop 的注释）。 */
   const onDesktopRef = useRef(onDesktop);
-  useEffect(() => { onDesktopRef.current = onDesktop; }, [onDesktop]);
   useEffect(() => {
       // 200ms 一拍：量进度、推快进条。不挂 requestAnimationFrame——
       // 快进条不需要 60fps，而这间屋子已经有波形在吃帧了。
@@ -320,7 +306,7 @@ export default function MediaRoom({ items, dirs, active, onPick, onPickFiles, on
 
   // 空格：播放台上是视频时切换播放。正在听和专注页也用空格，所以只在这一页接管。
   useEffect(() => {
-    if (!active || !current || current.kind !== 'video') return;
+    if (!active || template === 'desktop' || current?.kind !== 'video') return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.code !== 'Space' || event.repeat) return;
       const tag = (event.target as HTMLElement | null)?.tagName;
@@ -330,7 +316,7 @@ export default function MediaRoom({ items, dirs, active, onPick, onPickFiles, on
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [active, current]);
+  }, [active, current, template]);
 
   // 等窗口内容区真的开始变尺寸后再执行，最多等 250ms（兜底见 fullscreen-timing.ts）。
   //
@@ -451,9 +437,7 @@ export default function MediaRoom({ items, dirs, active, onPick, onPickFiles, on
   /**
    * 把放映台摆到桌面上，或者收回来。
    *
-   * 这里只发请求、记状态，窗口的存亡在主进程（electron/desktop-stage.cjs）。
-   * 不做「先检查有没有开」那种乐观更新：窗口有可能建失败（比如没有显示器），
-   * 按钮亮着而画面没出来比慢半拍更难受。关窗时主进程会回一条通知。
+   * 先同步按钮，关窗时主进程会回一条通知，覆盖从桌面直接关窗的情形。
    */
   const toggleDesktop = useCallback(() => {
     // 发 IPC 不能写在 setState 的 updater 里：React 严格模式会**重复调用**
@@ -466,7 +450,15 @@ export default function MediaRoom({ items, dirs, active, onPick, onPickFiles, on
   }, []);
 
   /* 桌面窗关掉了（用户 Alt+F4 或系统带走）→ 按钮回到未按下。 */
-  useEffect(() => listenStageClosed(() => setOnDesktop(false)), []);
+  useEffect(() => listenStageClosed(() => {
+    onDesktopRef.current = false;
+    setOnDesktop(false);
+  }), []);
+
+  // 只有透明版式有收回按钮。切出版式、移除最后一块组件时一起收回独立窗。
+  useEffect(() => {
+    if (onDesktopRef.current && (!desktopMode || !layers.length)) toggleDesktop();
+  }, [desktopMode, layers.length, toggleDesktop]);
 
   /**
    * 桌面窗上按下的动作。
@@ -482,7 +474,7 @@ export default function MediaRoom({ items, dirs, active, onPick, onPickFiles, on
   }), [onPrevTrack, onNextTrack]);
 
   /**
-   * 把「现在该画什么」挂到 window 上，主进程会来取给桌面窗。
+   * 每次内容变化都更新主进程的快照，静态画面在下次开窗时也要能取到。
    *
    * 每一样都要传：桌面窗是另一个渲染进程，它没有这些 React 状态，
    * 也没有 blob: 封面地址（那个只在创建它的进程里有效）。
@@ -566,7 +558,7 @@ export default function MediaRoom({ items, dirs, active, onPick, onPickFiles, on
               <button className="icon-button" aria-label="上一件" onClick={() => step(-1)}>
                 <ChevronLeft size={14} />
               </button>
-              {screenKind === 'video' ? (
+              {!desktopMode && screenKind === 'video' ? (
                 <button className="icon-button theater-play" aria-label={playing ? '暂停' : '播放'} onClick={() => setPlaying(value => !value)}>
                   {playing ? <Pause size={14} /> : <Play size={14} />}
                 </button>
@@ -631,13 +623,12 @@ export default function MediaRoom({ items, dirs, active, onPick, onPickFiles, on
                 />
               }
             />
-            <div className="theater-blank-hint">
-              <ImageIcon size={16} strokeWidth={1.2} />
-              {/* 透明版式从头到尾不用媒体：底就是桌面壁纸，画面这块本来
-                  就什么都不该铺。对它说「先添加几张图片」是在指一条
-                  走不通的路——用户 m12760 第 4 条要修的就是这类话。 */}
-              <span>{template === 'desktop' ? '点「图层」，加一块组件' : '先「从本地添加」几张图片或视频'}</span>
-            </div>
+            {!desktopMode && (
+              <div className="theater-blank-hint">
+                <ImageIcon size={16} strokeWidth={1.2} />
+                <span>从本地添加图片或视频</span>
+              </div>
+            )}
           </div>
           <div className="theater-bar">
             <div className="theater-controls">
@@ -649,10 +640,7 @@ export default function MediaRoom({ items, dirs, active, onPick, onPickFiles, on
               </button>
             </div>
             <div className="theater-copy">
-              {/* 透明版式没有画面要放，它要的是组件。同一块位置说两句不同的话，
-                  否则切到透明之后这里还在催用户去加图片。 */}
-              <b>{template === 'desktop' ? '空白桌面' : '空台面'}</b>
-              <small>{template === 'desktop' ? '图层里挑一块加上去看看' : '先放点东西进来'}</small>
+              <b>{desktopMode ? '透明' : '空台面'}</b>
             </div>
             <TheaterTools
               template={template}

@@ -37,6 +37,8 @@ test('打包分发的 AUMID 走别名表', () => {
 
 test('浏览器来源也能接（AUMID 形如 MSEdge 的进程名）', () => {
   assert.deepEqual(pickProcessForApp(list, 'msedge.exe'), { name: 'msedge.exe', pid: 400 });
+  assert.equal(pickProcessForApp(list, 'msedgewebview2.exe'), null);
+  assert.equal(pickProcessForApp(list, 'C:\\Apps\\CloudMusic.exe')?.pid, 200);
 });
 
 test('认不出来就返回 null，绝不猜一个凑数', () => {

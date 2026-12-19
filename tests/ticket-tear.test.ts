@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  clipRect, flightOf, flightSelectors, pickFlightRect, SHOT_SHARE, shouldTear,
-  tearDrop, tearProgress, TEAR_TRIGGER, TICKET_ASPECT,
+  clipRect, flightOf, flightSelectors, pickFlightRect, seamProgress, shouldTear,
+  slideOf, tearDrop, tearProgress, TEAR_TRIGGER, TICKET_ASPECT,
 } from '../src/ticket-tear.ts';
 
 test('撕开进度按票根高度换算，且夹在 0~1', () => {
@@ -20,9 +20,24 @@ test('高度或位移非法时不让它炸', () => {
 });
 
 test('拖过阈值才算撕开，阈值本身算撕开', () => {
+  assert.equal(TEAR_TRIGGER, 0.42);
   assert.equal(shouldTear(200 * TEAR_TRIGGER - 1, 200), false);
   assert.equal(shouldTear(200 * TEAR_TRIGGER, 200), true);
   assert.equal(shouldTear(200, 200), true);
+});
+
+test('齿孔按下拉距离松开，到 42% 全松，继续拖仍按实际位移跟手', () => {
+  const height = 381.125;
+  const trigger = height * TEAR_TRIGGER;
+  assert.equal(seamProgress(-1, height), 0);
+  assert.equal(seamProgress(trigger / 2, height), 0.5);
+  assert.equal(seamProgress(trigger, height), 1);
+  assert.equal(shouldTear(trigger, height), true);
+  assert.equal(seamProgress(trigger + 20, height), 1);
+  assert.equal(tearDrop(trigger + 20), trigger + 20);
+  assert.equal(shouldTear(trigger - 0.1, height), false);
+  assert.equal(seamProgress(trigger, 0), 0);
+  assert.equal(seamProgress(Number.NaN, height), 0);
 });
 
 // 撕法是「直上直下」（用户 m01988）：整条票根整体往下平移，手拉多少就走多少。
@@ -50,20 +65,55 @@ test('位移非法时票根留在原位，且不出 NaN', () => {
   }
 });
 
-test('飞行位移取左上角差，不是中心点差（缩放绕左上角做）', () => {
+test('松手惯性随速度增强，停住或反向后松手从静止起步', () => {
+  const still = slideOf(180, 85, 700, 0, 0);
+  const fast = slideOf(180, 85, 700, 2, 0);
+  const paused = slideOf(180, 85, 700, 2, 45);
+  assert.ok(fast.duration < paused.duration && paused.duration < still.duration);
+  assert.notEqual(fast.easing, still.easing);
+  assert.deepEqual(slideOf(180, 85, 700, 2, 150), still);
+  assert.deepEqual(slideOf(180, 85, 700, -2, 0), still);
+  assert.deepEqual(slideOf(180, 85, 700, Number.NaN, 0), still);
+});
+
+test('短窗口、长窗口和键盘确认时，票根上沿都滑出视口，过拉不会倒退', () => {
+  for (const [top, height, drop] of [[64, 560, 0], [64, 620, 160], [290, 1080, 210], [70, 560, 600]]) {
+    const slide = slideOf(drop, top, height, 1.2, 0);
+    assert.ok(top + slide.end > height);
+    assert.ok(slide.end >= drop);
+    assert.ok(slide.duration >= 100 && slide.duration <= 240);
+  }
+});
+
+test('飞行从左上角对齐，等比例画框两轴缩放相同', () => {
   const move = flightOf(
     { x: 100, y: 100, w: 200, h: 100 },
     { x: 400, y: 300, w: 600, h: 300 },
   );
-  // transform-origin: 0 0 + translate → scale，左上角只受 translate 影响。
   assert.equal(move.dx, 300);
   assert.equal(move.dy, 200);
   assert.equal(move.scale, 3);
+  assert.equal(move.scaleY, 3);
 });
 
-test('宽度为 0 时不做缩放，免得除出 Infinity', () => {
+test('短窗口的拼贴和铺满画框宽高比不同，落点四边都贴合', () => {
+  const from = { x: 136.5, y: 64, w: 572.1875, h: 380.28125 };
+  const screen = { x: 198, y: 12.5, w: 704, h: 396 };
+  const collage = { x: 210.45, y: 24.98, w: 443.66, h: 259.61 };
+  for (const target of [screen, collage]) {
+    const to = pickFlightRect([target], screen);
+    const { dx, dy, scale, scaleY } = flightOf(from, to);
+    assert.ok(Math.abs(from.x + dx - target.x) < 1e-9);
+    assert.ok(Math.abs(from.y + dy - target.y) < 1e-9);
+    assert.ok(Math.abs(from.x + dx + from.w * scale - target.x - target.w) < 1e-9);
+    assert.ok(Math.abs(from.y + dy + from.h * scaleY - target.y - target.h) < 1e-9);
+  }
+});
+
+test('宽高为 0 时不做缩放，免得除出 Infinity', () => {
   const move = flightOf({ x: 0, y: 0, w: 0, h: 0 }, { x: 10, y: 10, w: 20, h: 20 });
   assert.equal(move.scale, 1);
+  assert.equal(move.scaleY, 1);
 });
 
 test('票根比例照参考图取 1.95:1，不再是 16:9 撑出来的 2.57', () => {

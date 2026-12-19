@@ -23,24 +23,21 @@ function channel(): RavenChannel | undefined {
   return (window as Window & { raven?: RavenChannel }).raven;
 }
 
-/**
- * 请主进程问一次系统「麦克风」权限（macOS 会弹授权框）。
- *
- * 返回是否已获得。没有 preload（tools/probe 自己建的窗口）时按「已获得」处理：
- * 探针不需要权限桥，让随后的 getUserMedia 自己报真实错误，比在这里假装被拒要好查。
- *
- * 40 秒还没回音也按「已获得」结算：系统框可能被用户无视，
- * 这一步不能把整个开关永远卡在「正在接」。
- */
-export function askMicrophone(): Promise<boolean> {
+/** 只在 Mac 确认存在兼容输入时请求。关闭模式也要清理等待中的监听。 */
+export function askMicrophone(signal?: AbortSignal): Promise<boolean> {
   const ipc = channel();
-  if (!ipc) return Promise.resolve(true);
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (granted: boolean) => { if (settled) return; settled = true; off(); resolve(granted); };
-    const off = ipc.on('mic:result', (payload) => finish(payload === true));
-    if (!ipc.send('mic:ask', null)) { finish(true); return; }
-    window.setTimeout(() => finish(true), 40_000);
+  if (!ipc || signal?.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const cancel = () => finish(false);
+    const finish = (granted: boolean) => {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      off();
+      resolve(granted);
+    };
+    const timer = window.setTimeout(cancel, 40000);
+    const off = ipc.on('mic:result', payload => finish(payload === true));
+    signal?.addEventListener('abort', cancel, { once: true });
+    if (!ipc.send('mic:ask', null)) cancel();
   });
 }

@@ -15,15 +15,7 @@ function raven(): Raven | undefined {
   return (window as unknown as { raven?: Raven }).raven;
 }
 
-/**
- * 这台机器上「外部音乐」的音频该从哪来。
- *
- * 三种情况要分开，因为下一步动作完全不同：
- *   darwin  —— 主进程的 Core Audio tap。页面上没有设备可选，也没有虚拟声卡。
- *   win32   —— 虚拟声卡（VB-Cable），靠 getUserMedia。
- *   其它    —— 没 preload 的探针窗口走这里。探针从来没在 mac 上跑过外部音乐，
- *              让它退回虚拟声卡那条老路即可，行为和改动前完全一致。
- */
+/** 用于旧系统的回退选择和 macOS 专有交互。实际输入以 LineState 为准。 */
 export function tapPlatform(): 'darwin' | 'other' {
   return raven()?.platform === 'darwin' ? 'darwin' : 'other';
 }

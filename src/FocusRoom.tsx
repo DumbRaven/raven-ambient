@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type CSSProperties } from 'react';
 import { Pause, PictureInPicture2, Play, RotateCcw, SkipForward } from 'lucide-react';
 import {
   clock,
@@ -131,8 +131,7 @@ function FineDial({
 }
 
 export type FocusRoomProps = {
-  /** 专注视图是否可见；不可见时计时继续，但不占用空格键。
- */
+  /** 专注视图不可见时继续计时，把空格留给当前页面。 */
   active: boolean;
   playing: boolean;
   hasSelection: boolean;
@@ -223,6 +222,15 @@ export default function FocusRoom({ active, playing, hasSelection, onPlaySelecti
     };
   }, [active, state, now]);
 
+  // startFocus 只在新一轮创建 session，暂停和继续都会沿用同一份。
+  // 只在创建时读一次播放状态，用户中途手动停声后，继续计时也不会把声音重新打开。
+  const playAtStart = useEffectEvent(() => {
+    if (state.running && hasSelection && !playing) onPlaySelection();
+  });
+  useEffect(() => {
+    if (state.phase === 'focus' && state.session) playAtStart();
+  }, [state.phase, state.session]);
+
   const toggle = useCallback(() => {
     const at = Date.now();
     setNow(at);
@@ -235,8 +243,10 @@ export default function FocusRoom({ active, playing, hasSelection, onPlaySelecti
     if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== ' ' && event.code !== 'Space') return;
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const target = event.target as HTMLElement | null;
-      if (target && ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(target.tagName)) return;
+      if (target?.isContentEditable || target?.closest?.('input, textarea, select, button, summary, a[href], [role="button"]')) return;
+      if (document.querySelector('dialog[open], .play-card')) return;
       event.preventDefault();
       if (event.repeat) return;
       toggle();
@@ -273,15 +283,7 @@ export default function FocusRoom({ active, playing, hasSelection, onPlaySelecti
     setState((current) => applyFocusSettings(current, next));
   }
 
-    /** 开始专注。顺手把音乐起起来（如果用户选过），但只在「本来没在放」时才动。 */
-  function begin() {
-    const at = Date.now();
-    setNow(at);
-    if (!playing && hasSelection) onPlaySelection();
-    setState((current) => startFocus(current, settings, at));
-  }
-
-  const primaryLabel = state.running ? '暂停' : remaining < total ? '继续' : state.phase === 'focus' ? '开始专注' : '开始休息';
+  const primaryLabel = state.running ? '暂停' : state.session ? '继续' : state.phase === 'focus' ? '开始专注' : '开始休息';
 
   return (
     <section className="focus-room" aria-label="专注计时">
@@ -312,7 +314,7 @@ export default function FocusRoom({ active, playing, hasSelection, onPlaySelecti
             </div>
           </div>
           <div className="focus-actions" onKeyDown={event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); }}>
-            <button className="primary-button" onClick={state.running ? toggle : begin}>
+            <button className="primary-button" onClick={toggle}>
               {state.running ? <Pause size={14} /> : <Play size={14} />}
               {primaryLabel}
             </button>
@@ -325,7 +327,7 @@ export default function FocusRoom({ active, playing, hasSelection, onPlaySelecti
             </button>
             <button
               className="secondary-button"
-              onClick={() => setState((current) => skipFocus(current, settings))}
+              onClick={skip}
               aria-label={`跳过${phaseNames[state.phase]}`}
             >
               <SkipForward size={14} />

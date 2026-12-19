@@ -19,9 +19,6 @@ const OUT = path.join(ROOT, 'release', 'dist');
 const STAGE = path.join(OUT, 'Raven Ambient');
 
 if (!fs.existsSync(SRC)) throw new Error('还没有 win-unpacked，先跑 package:win');
-if (!fs.existsSync(path.join(ROOT, '.cable'))) {
-  console.log('没有 .cable，虚拟声卡驱动不会打进包里（说明文本会改成官网链接）');
-}
 
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const tag = process.env.RAVEN_VERSION || 'v' + pkg.version;
@@ -34,42 +31,13 @@ fs.cpSync(SRC, STAGE, { recursive: true });
 
 // 2. 使用说明
 fs.cpSync(path.join(ROOT, 'docs', '使用说明.html'), path.join(STAGE, '使用说明.html'));
-fs.cpSync(path.join(ROOT, 'docs', 'images'), path.join(STAGE, 'images'), { recursive: true });
+fs.cpSync(path.join(ROOT, 'docs', 'images'), path.join(STAGE, 'images'), {
+  recursive: true,
+  // 旧设置截图还在引导用户切换输出设备，使用说明也没有引用它。
+  filter: source => path.basename(source) !== '06-settings.png',
+});
 
-// 3. 可选虚拟声卡：只带装驱动需要的文件，不带测试音频
-//
-// 注意：.cable 在 .gitignore 里，所以本地打包会带上驱动，CI 上不会。
-// 说明文本必须跟着走——不然 CI 打出来的包里「先看这里」会指着一个不存在的文件夹。
-const cableSrc = path.join(ROOT, '.cable');
-const cableDst = path.join(STAGE, '可选-虚拟声卡');
-const cableIncluded = fs.existsSync(cableSrc);
-if (cableIncluded) {
-  fs.mkdirSync(cableDst, { recursive: true });
-  for (const name of ['VBCABLE_Setup_x64.exe', 'VBCABLE_Setup.exe', 'VBCABLE_ControlPanel.exe', 'readme.txt']) {
-    const from = path.join(cableSrc, name);
-    if (fs.existsSync(from)) fs.cpSync(from, path.join(cableDst, name));
-  }
-  fs.writeFileSync(path.join(cableDst, '说明.txt'), [
-    'VB-Cable 虚拟声卡（可选）',
-    '',
-    '只有想用「外部音乐」功能（让网易云、Spotify 这类播放器当音乐来源）才需要装它。',
-    '不装的话，软件的其他功能完全正常。',
-    '',
-    '怎么装：',
-    '1. 右键 VBCABLE_Setup_x64.exe，选择「以管理员身份运行」',
-    '2. 点 Install Driver。安装过程中窗口可能短暂显示「未响应」，等它自己结束',
-    '3. 装完必须重启电脑',
-    '',
-    '装完之后怎么用，见上一层的「使用说明.html」第 04 节。',
-    '',
-    'VB-Cable 由 Vincent Burel 开发，是 donationware（自愿捐赠）。',
-    '项目主页：https://vb-audio.com/Cable/',
-    '授权：https://vb-audio.com/Services/licensing.htm',
-    '这里只原样分发官方安装包，未做任何修改。',
-  ].join('\r\n'), 'utf8');
-}
-
-// 4. 先看这里
+// 3. 先看这里
 fs.writeFileSync(path.join(STAGE, '先看这里.txt'), [
   `Raven Ambient ${tag} · 免安装版`,
   '',
@@ -80,20 +48,16 @@ fs.writeFileSync(path.join(STAGE, '先看这里.txt'), [
   '',
   '使用方法见「使用说明.html」，双击就能用浏览器打开。',
   '',
-  ...(cableIncluded
-    ? [
-      '如果想用「外部音乐」功能（让网易云之类的播放器当音乐来源），',
-      '再装「可选-虚拟声卡」里的驱动。不装不影响其他功能。',
-    ]
-    : [
-      '如果想用「外部音乐」功能（让网易云之类的播放器当音乐来源），',
-      '需要另装一个虚拟声卡：https://vb-audio.com/Cable/',
-      '下载 VBCABLE_Driver_Pack45.zip，以管理员身份运行 VBCABLE_Setup_x64.exe。',
-      '不装不影响其他功能。',
-    ]),
+  '从 0.4 升级时，如果之前把系统或播放器的输出改成了虚拟声卡，',
+  '请先改回实际使用的音箱或耳机。',
+  '',
+  '想让环境音跟着网易云、Spotify 等播放器自动避让？',
+  '在 Windows 11 上照常放歌，打开「设置 → 外部音乐模式」即可，无需另装驱动。',
+  '如果看不到歌名，请检查播放器的「系统媒体控制」（SMTC）开关。',
+  '「定时休息」只停 Raven 自己的声音，外部播放器会继续播放。',
 ].join('\r\n'), 'utf8');
 
-// 5. 压缩
+// 4. 压缩
 //
 // 不用系统的 tar 程序：bsdtar 在 GitHub Actions 的 runner 上压 260 MB 会以
 // 0xC0000005（访问冲突）崩掉，本地每次成功；换成 xz 也一样崩。发版流程不能

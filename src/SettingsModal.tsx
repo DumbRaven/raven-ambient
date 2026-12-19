@@ -5,9 +5,8 @@ import { radioKeyDown } from './radio-keys';
 import { formatTime } from './model';
 import { trackTransitions, transitionHints, transitionNames, type Cabinet, type TrackTransition } from './records';
 import { checkForUpdate, openDownload } from './update-bridge';
-import { noCableHint } from './line-in.ts';
-import { tapPlatform } from './audio-tap-bridge.ts';
-import { nativeAudioPlatform } from './system-audio-bridge.ts';
+import type { LineState } from './line-in';
+import PlayerVolume from './PlayerVolume';
 import { appLabel, type NowPlaying } from './now-playing';
 import { lineStatusText } from './line-status';
 import type { UpdateReply } from './update-state';
@@ -18,22 +17,13 @@ import type { UpdateReply } from './update-state';
  * 每一项都是「一件具体的事」，所以按组排，不放总说明——用户是来找某一项的，
  * 不是来读目录的。说明文字只在「为什么值得做」这一层出现（比如清理只删封面图）。
  */
-export default function SettingsModal({ cabinet, busy, background, lineError, noCable, lineHint, status, nowPlaying, sleepUntil, remaining, imageInput, onChange, onClearBackground, onToggleLineMode, onClearCoverCache, onSetSleep }: {
+export default function SettingsModal({ cabinet, busy, background, line, status, nowPlaying, sleepUntil, remaining, imageInput, onChange, onClearBackground, onToggleLineMode, onClearCoverCache, onSetSleep }: {
   cabinet: Cabinet;
   busy: string;
   background: string;
-  lineError: string;
-  /** 这台机器没装虚拟声卡。与 lineError 互斥：它不占用带「再试一次」的错误块。 */
-  noCable: boolean;
-  /**
-   * mac 那条路上「没接上」的具体原因，已经是一句给用户看的话。
-   *
-   * 与 noCable / lineError 三选一：mac 上不存在「装没装虚拟声卡」这件事，
-   * 四种失败原因（不支持/没权限/缺程序/说不清）也不能压成一个布尔。
-   */
-  lineHint: string;
+  line: LineState;
   status: { lineInput: number; ducked: boolean; lineLive: boolean };
-  /** 当前的媒体会话。只用它的 `app` 告诉用户「正在跟随哪个播放器」。 */
+  /** 媒体会话和实际输出可能分别到达。 */
   nowPlaying: NowPlaying;
   sleepUntil: number;
   remaining: number;
@@ -93,11 +83,11 @@ export default function SettingsModal({ cabinet, busy, background, lineError, no
   const newer = update?.result.status === 'newer' ? update.result : null;
   const version = update?.current ?? '';
 
-  const mac = tapPlatform() === 'darwin';
-  // 两个平台现在都走系统自带能力（mac 是 ScreenCaptureKit、Windows 是进程回环），
-  // 都不用改系统输出设备；只有回退到虚拟声卡那台机器才该提 CABLE Input。
-  const native = nativeAudioPlatform();
-  const player = appLabel(nowPlaying.app);
+  const app = line.app || nowPlaying.app;
+  const player = appLabel(app);
+  const activeOutputs = line.others?.map(appLabel).filter(label => label && label !== player);
+  const hasStream = line.kind === 'stream';
+  const error = line.error || (nowPlaying.metadataError && !line.app ? '播放器识别组件暂时不可用' : '');
 
   return (
     <>
@@ -119,61 +109,43 @@ export default function SettingsModal({ cabinet, busy, background, lineError, no
 
       <div className="settings-group">
         <h3>声音的分寸</h3>
-        <Slider label="音乐总音量" value={cabinet.musicVolume} onChange={musicVolume => onChange({ musicVolume })} />
-      </div>
-
-      <div className="settings-group">
-        <h3>外部音乐</h3>
-        <p>
-          {native && !noCable
-            ? (mac
-              ? <>打开开关后，第一次要去「系统设置 → 隐私与安全性 → 录屏与系统录音」里，把上面那一节里本程序的开关打开，再退出重开一次。<span>外部音乐会在响起时压低环境音。</span></>
-              : <>直接打开下面的开关就好，不用改系统输出，也不用装虚拟声卡。<span>外部音乐会在响起时压低环境音。</span></>)
-            : noCable
-            ? <>装好之后，把播放器的输出切到 CABLE Input。<span>外部音乐会在响起时压低环境音。</span></>
-            : <>把播放器的输出切到 CABLE Input，再打开下面的开关。<span>外部音乐会在响起时压低环境音。</span></>}
-        </p>
+        {(!cabinet.lineMode || hasStream) && (
+          <Slider label="音乐总音量" value={cabinet.musicVolume} onChange={musicVolume => onChange({ musicVolume })} />
+        )}
+        {cabinet.lineMode && !hasStream && (
+          <Slider label="环境音总音量" value={cabinet.master} onChange={master => onChange({ master })} />
+        )}
         <label className="line-mode-toggle">
           <input type="checkbox" checked={cabinet.lineMode} onChange={e => onToggleLineMode(e.target.checked)} />
           <span className="line-mode-switch" aria-hidden="true" />
           <span className="line-mode-copy">
             <b>外部音乐模式</b>
-            <small>{cabinet.lineMode ? '音乐来自外部播放器，这里只留环境音' : '关着的时候播放本地唱片'}</small>
+            <small>跟随播放器，音乐响起时压低环境音</small>
           </span>
         </label>
-        {cabinet.lineMode && (
+        {cabinet.lineMode && !error && (
           <div className="line-in-meter" aria-label="外部音乐电平">
-            <span style={{ '--level': `${Math.round(status.lineInput * 100)}%` } as CSSProperties} />
-            <small>
-              {lineStatusText({
-                player,
-    others: nowPlaying.others,
-                level: status.lineInput,
-                ducked: status.ducked,
-                live: status.lineLive,
-                error: lineError,
-                hint: lineHint,
-                cableMissing: noCable,
-                cableHint: noCableHint(),
-              })}
-            </small>
+            <span style={{ '--level': Math.round(status.lineInput * 100) + '%' } as CSSProperties} />
+            <small>{line.kind === 'connecting' ? '正在连接…' : lineStatusText({
+              player,
+              others: activeOutputs?.length ? activeOutputs : nowPlaying.others,
+              activeOutputs: !!activeOutputs?.length,
+              level: status.lineInput,
+              ducked: status.ducked,
+              live: status.lineLive,
+              hint: line.hint,
+            })}</small>
           </div>
         )}
-        {cabinet.lineMode && (
-          <label className="line-volume">
-            <span>外部音乐音量</span>
-            <input type="range" min={0} max={100} value={cabinet.lineVolume} aria-label="外部音乐音量" onChange={e => onChange({ lineVolume: Number(e.target.value) })} style={{ '--fill': `${cabinet.lineVolume}%` } as CSSProperties} />
-            <small>{cabinet.lineVolume}%</small>
-          </label>
+        {cabinet.lineMode && line.kind === 'native' && line.app && <PlayerVolume key={line.app} app={line.app} receiving={line.receiving} />}
+        {cabinet.lineMode && hasStream && (
+          <Slider label="外部音乐音量" value={cabinet.lineVolume} onChange={lineVolume => onChange({ lineVolume })} />
         )}
-        {lineError && (
+        {cabinet.lineMode && error && (
           <div className="line-in-error" role="alert">
-            <p>{lineError}</p>
-            {/* 失败之后没有出路，用户只能关掉设置再开一遍。
-                这个按钮就是那条出路：连着上一次失败的原因再试一次。 */}
+            <p>{error}</p>
             <button type="button" className="text-button" disabled={!!busy} onClick={() => onToggleLineMode(true)}>
-              <RotateCcw size={12} />
-              再试一次
+              <RotateCcw size={12} />再试一次
             </button>
           </div>
         )}
@@ -193,12 +165,9 @@ export default function SettingsModal({ cabinet, busy, background, lineError, no
 
       <div className="settings-group">
         <h3>存储</h3>
-        <p>
-          换过封面之后，旧的那张还留在本地。<span>清理只删这些不再被引用的封面图，音频和唱片一张都不会动。</span>
-        </p>
         <button className="secondary-button full-width" disabled={!!busy} onClick={onClearCoverCache}>
           {busy ? <LoaderCircle size={15} className="loading-spin" /> : <RotateCcw size={15} />}
-          {busy || '清理封面缓存'}
+          {busy || '清理未使用的封面'}
         </button>
       </div>
 
@@ -242,7 +211,7 @@ export default function SettingsModal({ cabinet, busy, background, lineError, no
       <div className="settings-group">
         <h3>定时休息</h3>
         <label className="sleep-select">
-          在这之后停止全部声音
+          {cabinet.lineMode ? '定时停止环境音' : '定时停止播放'}
           <select aria-label="定时休息" value={sleepUntil ? 'active' : '0'} onChange={e => onSetSleep(e.target.value)}>
             {sleepUntil > 0 && <option value="active">剩余 {formatTime(remaining)}</option>}
             <option value="0">不设定时</option>

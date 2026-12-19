@@ -1,15 +1,6 @@
-/**
- * 外部音乐正在播什么。
- *
- * Windows 的系统媒体会话（SMTC）是唯一能知道「别的播放器在放什么」的接口，
- * 浏览器里没有对应 API，所以由 electron/nowplaying/NowPlaying.exe 这个只读小程序
- * 常驻监听，把变化通过 IPC 推过来。这里只放类型和纯函数，不碰 IPC，
- * 这样测试可以直接跑，也方便以后换别的平台实现。
- */
-
 /** 一次快照。cover 是 data URL，拿不到封面时是空串。 */
 export type NowPlaying = {
-  /** 播放器的可执行文件名，比如 cloudmusic.exe。 */
+  /** Mac 提供 bundle ID，Windows 提供 AUMID 或进程名。 */
   app: string;
   title: string;
   artist: string;
@@ -24,6 +15,7 @@ export type NowPlaying = {
    * 否则用户只看到一个名字，会以为另一个被忽略了（2026-12-04 用户提的问题）。
    */
   others: string[];
+  metadataError?: 'unavailable';
 };
 
 export const emptyNowPlaying: NowPlaying = {
@@ -38,6 +30,9 @@ const appNames: Record<string, string> = {
   kuwo: '酷我音乐',
   spotify: 'Spotify',
   applemusic: 'Apple Music',
+  itunes: 'iTunes',
+  zunemusic: '媒体播放器',
+  'media.player': '媒体播放器',
   foobar: 'foobar2000',
   musicbee: 'MusicBee',
   aimp: 'AIMP',
@@ -45,6 +40,7 @@ const appNames: Record<string, string> = {
   chrome: 'Chrome',
   msedge: 'Edge',
   firefox: 'Firefox',
+  safari: 'Safari',
   telegram: 'Telegram',
 };
 
@@ -60,6 +56,8 @@ const appNames: Record<string, string> = {
  */
 const bundleIds: Record<string, string> = {
   'com.apple.music': 'applemusic',
+  'com.apple.safari': 'safari',
+  'com.microsoft.edgemac': 'msedge',
   'com.netease.163music': 'cloudmusic',
   'com.tencent.qqmusicmac': 'qqmusic',
 };
@@ -125,6 +123,7 @@ export function parseNowPlaying(raw: unknown): NowPlaying {
     }
   }
   return {
+    ...(data.metadataError === 'unavailable' ? { metadataError: 'unavailable' as const } : {}),
     app: text(data.app),
     title: text(data.title),
     artist: text(data.artist),

@@ -183,7 +183,8 @@ export default function TheaterTools({
           className="icon-button theater-expand"
           aria-label={onDesktop ? '收回桌面放映' : '放到桌面'}
           aria-pressed={onDesktop}
-          title={onDesktop ? '收回桌面放映' : '放到桌面'}
+          disabled={!onDesktop && !layersMenu.value.length}
+          title={onDesktop ? '收回桌面放映' : layersMenu.value.length ? '放到桌面' : '先添加图层'}
           onClick={onToggleDesktop}
         >
           <MonitorPlay size={13} />

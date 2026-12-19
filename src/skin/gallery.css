@@ -254,6 +254,10 @@
   transition: background 160ms ease, color 160ms ease;
 }
 
+.ticket-stage > .ticket-remove:disabled {
+  visibility: hidden;
+}
+
 .ticket-stage > .ticket-remove:hover { background: #efe8d855; }
 
 .ticket-stage > .ticket-remove.armed {
@@ -1179,10 +1183,13 @@
   }
 }
 
-/* ── 浮起来的那一张 ─────────────────────────────────────────────
-   点击之后票从中缝对折处抬起来，铺在页面中间放大；撕开才继续。
-   底下压一层磨砂暗幕：不压暗的话票与背后的票挤在一起，看不出「浮起来」。
-   层级 72 高于控制条（14）与信息条（8），低于桌面窗的 90。 */
+/* 浮层中的整条票根。下拉位移和沿齿孔松开的进度分别计算。 */
+@property --ticket-seam {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
 .ticket-stage {
   position: fixed;
   inset: 0;
@@ -1190,18 +1197,13 @@
   display: grid;
   place-items: center;
   padding: 6vh 4vw;
+  overflow: hidden;
+  overscroll-behavior: contain;
   background: #0b0f14a8;
   backdrop-filter: blur(14px) saturate(1.1);
   animation: ticket-veil 240ms ease both;
-  /* 浮层里整块都不许选中文字。票根是要按住往上撕的，pointerdown 之后
-     浏览器默认会开始拖选，手指划过票面时片名、条码就被涂成蓝色——
-     撕到一半满屏蓝底白字（用户 m03830 报的）。
-     user-select 加在浮层这一层就够了，下面所有票面文字一起继承。
-     不写在 .ticket-lift-panel 上，是因为浮层的点按关闭也走这块：
-     一旦有选区，点击会被当成「取消选区」而不是关闭。 */
   user-select: none;
   -webkit-user-select: none;
-  /* 触屏上同样不许把拖动解释成滚动/长按菜单，否则 pointermove 会被抢掉。 */
   touch-action: none;
 }
 
@@ -1220,20 +1222,23 @@
 }
 
 .ticket-lift {
-  /* 整条票根往下平移了多少像素。由 MediaTickets 每帧写进来，
-     取值是手的位移本身，纯函数在 ticket-tear.ts 的 tearDrop() 里。 */
   --drop: 0px;
+  --shot-width: 72%;
+  --ticket-ratio: 0.4785;
   position: relative;
   display: flex;
-  gap: 0;
-  aspect-ratio: 100 / 47.85;
-  width: min(1040px, 92vw);
+  /* 子画面可以大于票面，固定外框尺寸，避免居中原点随之移动。 */
+  /* 短窗口上方给移出按钮留 64px，下方留一段完整确认行程和 16px 余量。
+     空间够时保持居中，只有下沿碰到预留区才把整张票往上挪。 */
+  --lift-width: min(1040px, 92vw, (100vh - 80px) / (1 + var(--tear-trigger)) / var(--ticket-ratio));
+  width: var(--lift-width);
+  height: calc(var(--lift-width) * var(--ticket-ratio));
+  translate: 0 min(0px, 50vh - (0.5 + var(--tear-trigger)) * 100% - 16px);
   padding: 0;
   background: transparent;
   container-type: inline-size;
   filter: drop-shadow(0 24px 54px #1a140c6b);
   animation: ticket-lift-up 320ms cubic-bezier(0.22, 0.72, 0.3, 1) both;
-  transition: filter 220ms ease;
 }
 
 @keyframes ticket-lift-up {
@@ -1244,115 +1249,81 @@
 .ticket-lift-shot {
   position: relative;
   display: block;
-  flex: 0 0 72%;
+  flex: none;
+  width: var(--shot-width);
   min-width: 0;
   height: 100%;
-  /* 与列表里同一套形状：只有外缘（左）两角圆。 */
-  border-radius: 0;
-  /* 孔里不垫色，透出浮层下面的暗幕（与列表同一套形状规则）。 */
+  overflow: hidden;
 }
 
-/* 浮层里那张也要同一个比例，否则撕开前后形状不一样、飞出去那一刻会跳一下。
-   宽度撑满就行，高度由外层 .ticket-lift 的 aspect-ratio 定。
-   必须保持 flex 居中：写成 display:block 时 img 的 margin:auto 只管左右，
-   画面会顶到票的上沿（实测上下纸边 0 / 77px），16:9 的框就贴边了。 */
 .ticket-lift-shot .ticket-shot {
-  display: flex;
-  align-items: center;
-  justify-content: center;
   flex: none;
   width: 100%;
   height: 100%;
   margin: 0;
 }
 
-/* 撕开时整条票根**直着往下**分离，不是掀角、不是斜折痕、不是烧成灰。
-
-   这条是用户 m01142 拍的板：「我感觉票根是右侧都撕掉吧」——撕掉的不是
-   一个角、也不是一层灰，是右边那条印着片名与条码的**整条**。所以这里既没有
-   折痕也没有背影纸：撕口就是封面与票根之间那条竖缝，手往下拉多少，
-   缝就从顶往下裂多少，裂开的那段跟着手走。
-
-   ——为什么不是整块平移（第一版就是那么做的）：
-   两张纸各自在接缝那条边上有一列半圆孔，拼起来才是完整的圆。整块平移意味着
-   右边那条的孔相对左边错开，错开的距离是「位移 × 0.76」，拖到阈值时约 159px，
-   而孔的间距只有 20.8px —— 整列孔全部错位，每个孔里一半透出浮层后面的暗、
-   一半是邻居的米色纸，混起来就是用户看到的那圈灰（m02721「锯齿部分还有
-   不合适的阴影」）。
-
-   现在这条读起来不假的原因：撕口那一刀只切在**票根自己身上**，封面那边
-   一个孔都没动，所以不存在「两半的孔相对错位」这件事。
-
-   ——为什么不是整块绕轴转、也不是 skew（第二、三版）：
-   那都是把右半当成一块硬板在动。绕接缝转是平面翻转、没有曲率；skew 更糟，
-   实测手拖 210px 时右上角被抬了 94.6px，整块像纸片飞起来。用户 m04023 说
-   「这是一个柔软的东西明白吗，这是一种折叠」——那条路走到头就是下面的狗耳。
-
-   ——为什么不是切成 8 条横带各自转（第四版）：
-   相邻两条的边不再共线，接缝裂成阶梯（探针 maxSeam 从 1.04 涨到 6.21），
-   看着像把票切成八片错开。用户 m03567 说的「分段的也太生硬了」就是它。
-
-   ——为什么不是斜折痕翻角（第五版，也是最后一版折法）：
-   折痕从右下角斜切过去，切下来的三角翻过 180 度露纸背。它确实落在了纸面之内、
-   也确实「像个折起来的角」，但那是**折**不是**撕**，而且折出来只是一小块，
-   跟「右侧都撕掉」差得远。用户 m04030 要的「从右下角掀起来然后折叠着往上撕」
-   在物理上就不成立——折叠与撕开是两种形变。
-
-   现在的做法是**整条平移**：票根从上沿起整体跟着手往下走，一路滑出浮层。
-   不裁开、不分两段。用户 m01988 打断过一版「裂口 + 上段跟手、下段不动」的设计：
-   「这个撕票根有这么复杂吗，是不是你想错了，我要的就是直上直下就行了」——
-   那句是对的，票被撕走这件事本身没有两段，把一个整体拆成两套坐标系之后，
-   屏幕上剩下的是「票根上半截凭空消失」，不是撕。 */
 .ticket-lift-panel {
-  position: relative;
-  display: block;
-  flex: 1;
-  min-width: 0;
-  /* 与列表里同一套形状：只有外缘（右）两角圆。 */
-  border-radius: 0;
-  /* 整条票根的位移就这一条：--drop 由 MediaTickets 每帧写进来，
-     等于手的位移像素数。 */
-  translate: 0 var(--drop, 0px);
-  /* 这里刻意不写 opacity：opacity 不到 1 会让元素成为「分组元素」，
-     淡出效果会连同它下面所有子元素一起被合成一次，拖动时边缘会糊。
-     淡出挂在 .ticket-stage[data-phase='flying'] 那条规则上（见下）。 */
+  position: absolute;
+  inset: 0 0 0 var(--shot-width);
+  cursor: grab;
+  translate: 0 var(--drop);
 }
 
-/* 票面：一份完整的票面，跟着面板整体位移。
-   为什么不把票裁成两段：裁开之后必须有「谁压谁」「裁完再挪会不会错位」
-   「键盘路径没有位移怎么办」这些配套问题，而它们全都只是为了一种用户没有
-   要求的形变。整条平移把这些问题一次性消掉。
-
-   **display: flex 不能省**。这层是 .ticket-panel 的定位父级，而 .ticket-panel
-   靠 `flex: 1` 撑满高度——那个 flex 只在 flex 容器里生效。写成 display:block
-   时父级高度是对的（inset:0 撑着），子级却塌成内容高度：实测 1724×846 画幅下
-   .ticket-face 497.6px、里面的 .ticket-panel 只剩 204.8px，票面短了一大截，
-   屏幕上就是用户 m02164 报的「点开之后怎么票根只剩一半了」。
-
-   上一版能正常显示，是因为当时 .ticket-panel 单独有一条
-   `position: absolute; inset: 0; width: 100%; height: 100%`；换成这一层壳的
-   时候把那条一起删了，`height: 100%` 也跟着没了。留一个 flex 容器比给子级
-   补一条 height 更稳：以后再有别的东西想塞进票面，不用记得补高度。 */
+/* 只有一张纸。位移留在外层，内层从靠近撕口的上端微微弯开。
+   保留 flex，让里面的 .ticket-panel 始终撑满整张票的高度。 */
 .ticket-face {
   position: absolute;
   inset: 0;
   display: flex;
   pointer-events: none;
+  transform-origin: left bottom;
+  transform: skewX(calc(-0.85deg * var(--ticket-seam)));
+  transition: translate 90ms ease-out;
 }
 
-/* 松手没撕成时，票根要滑回原位。按住期间不能有过渡，
-   否则纸会追在手指后面漂（下一条把它关掉）。 */
-.ticket-lift[data-holding='false'] .ticket-lift-panel {
-  transition: translate 260ms cubic-bezier(0.3, 0.9, 0.4, 1);
+.ticket-lift[data-tearable='true'] .ticket-face {
+  translate: 0.32cqw 0;
 }
 
-/* 按住期间零过渡：纸必须死死跟着手指，迟一帧都会觉得发飘。 */
-.ticket-lift[data-holding='true'] .ticket-lift-panel {
-  transition: none;
+/* 光影随撕口向下展开。纸面上的亮边和浅阴影都压在字下，沿用票面原有的齿孔遮罩。 */
+.ticket-lift-panel .ticket-panel::after,
+.ticket-lift-shot .ticket-shot::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  opacity: min(1, var(--ticket-seam) * 4);
+  mask-image: linear-gradient(to bottom,
+    var(--bold-solid) calc(var(--ticket-seam) * 100% - 8%),
+    transparent calc(var(--ticket-seam) * 100% + 8%));
 }
 
-.ticket-lift[data-tearable='true'] {
-  filter: drop-shadow(0 24px 54px #1a140c6b) brightness(1.04);
+.ticket-lift-panel .ticket-panel::after {
+  inset: 0;
+  z-index: -1;
+  background:
+    linear-gradient(97deg,
+      color-mix(in srgb, var(--ticket-ink) 23%, transparent),
+      color-mix(in srgb, var(--bold-edge) 56%, transparent) 5%,
+      color-mix(in srgb, var(--ticket-ink) 8%, transparent) 12%,
+      transparent 25%),
+    linear-gradient(173deg,
+      color-mix(in srgb, var(--bold-edge) 42%, transparent),
+      transparent 13%);
+}
+
+.ticket-lift-shot .ticket-shot::after {
+  width: 1.8cqw;
+  background: linear-gradient(to left, color-mix(in srgb, var(--bold-ink) 24%, transparent), transparent);
+}
+
+/* 下拉时无过渡。松手回弹只越过起点一点，齿孔和卷边同时复位。 */
+.ticket-lift[data-holding='false'] {
+  transition: --ticket-seam 180ms ease-out;
+}
+
+.ticket-stage[data-phase='idle'] .ticket-lift[data-holding='false'] .ticket-lift-panel {
+  transition: translate 230ms cubic-bezier(0.24, 0.78, 0.34, 1.14);
 }
 
 .ticket-lift-panel:active {
@@ -1385,77 +1356,76 @@
   color: #efeada;
   white-space: nowrap;
   text-shadow: 0 1px 6px #0b0f14cc;
-  animation: ticket-tip 2.4s ease-in-out 600ms infinite;
+  opacity: 0.9;
 }
 
-@keyframes ticket-tip {
-  0%, 100% { opacity: 0.35; translate: -50% 0; }
-  50% { opacity: 0.9; translate: -50% -3px; }
-}
-
-/* ── 撕下来的票根滑出浮层 ────────────────────────────────────────
-   手一松，剩下的路自己走完：从当前位置继续往下滑出浮层，带一点加速，
-   像一张纸被抽走。滑完再让画面飞——两条轨迹方向相反，同时开跑眼睛不知道跟哪条。
-
-   为什么用关键帧而不是继续改 --drop：--drop 是每帧由 React 写进来的手部位移，
-   松手之后它就不再变化了。要「自己走完剩下的路」，得让这一段位移由 CSS
-   关键帧接管，起点是手松开的位置（当前 --drop），终点是整条票根滑出浮层。 */
+/* 松手后沿原方向滑到视口外，整张纸保留到最后。动画结束事件驱动下一阶段。 */
 .ticket-stage[data-phase='cutting'] .ticket-lift-panel {
-  animation: ticket-slide 260ms cubic-bezier(0.4, 0, 0.9, 0.6) forwards;
+  animation: ticket-slide var(--slide-time) var(--slide-easing) both;
 }
 
 @keyframes ticket-slide {
-  from { translate: 0 var(--drop, 0px); opacity: 1; }
-  /* 尾段同步淡出：票根滑到浮层边缘时直接消失会读成「被裁掉」，
-     淡掉才像滑出了画面。110% 保证整条（含内边距）走干净。 */
-  to { translate: 0 calc(var(--drop, 0px) + 110%); opacity: 0; }
-}
-
-/* 剩下左半边画面往放映台飞。落点由 flightOf 算（浮层里这一块的矩形 →
-   幕布的矩形），这里只负责把三个数接上。 */
-.ticket-stage[data-phase='flying'] .ticket-lift-shot {
-  transform: translate(var(--fly-x, 0), var(--fly-y, 0)) scale(var(--fly-scale, 1));
-  transform-origin: 0 0;
-  transition: transform 520ms cubic-bezier(0.3, 0.72, 0.28, 1);
-}
-
-/* 飞的时候纸已经撕完了，这里不再写 background / box-shadow——
-   那会盖回一层纸，把「只剩画面在飞」变成「整张票在飞」。 */
-.ticket-stage[data-phase='flying'] .ticket-lift {
-  background: transparent;
+  from { translate: 0 var(--drop); }
+  to { translate: 0 var(--slide-end); }
 }
 
 .ticket-stage[data-phase='flying'] .ticket-lift-panel {
-  display: none;
+  translate: 0 var(--slide-end);
+  pointer-events: none;
+}
+
+.ticket-stage[data-phase='flying'] {
+  background-color: transparent;
+  backdrop-filter: blur(0) saturate(1);
+  transition: background-color var(--fly-time) ease, backdrop-filter var(--fly-time) ease;
+}
+
+.ticket-stage[data-phase='flying'] .ticket-lift {
+  filter: drop-shadow(0 0 0 transparent);
+  transition: filter var(--fly-time) ease;
+}
+
+/* 以左上角为起点改变框的真实尺寸。内部媒体一直按 cover 取景，
+   拼贴与相集的比例不同也不会把画面拉扁。 */
+.ticket-stage[data-phase='flying'] .ticket-lift-shot {
+  mask-image: var(--fly-mask);
+  mask-position: right bottom;
+  mask-repeat: no-repeat;
+  animation: ticket-fly var(--fly-time) cubic-bezier(0.27, 0.7, 0.26, 1) both;
+}
+
+.ticket-stage[data-phase='flying'] .ticket-shot {
+  --perf-r: calc(0.55cqw * var(--ticket-seam));
+  --tooth-r: calc(0.47cqw * var(--ticket-seam));
+  --ticket-corner: calc(1.1cqw * var(--ticket-seam));
+}
+
+@keyframes ticket-fly {
+  from {
+    --ticket-seam: 1;
+    mask-size: 116% 126%;
+  }
+  to {
+    --ticket-seam: 0;
+    translate: var(--fly-x) var(--fly-y);
+    width: calc(var(--shot-width) * var(--fly-scale));
+    height: calc(100% * var(--fly-scale-y));
+    mask-size: 100% 100%;
+    border-radius: var(--fly-radius);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ticket,
-  .ticket-stage,
-  .ticket-lift {
-    animation: none;
-    transition: none;
-  }
-
-  /* 降级态：不做滑落，撕开就直接跳到「已经没了」。
-     位移仍然是同一套 --drop，只是不走 260ms 的关键帧，一帧之内换成结果。 */
-  .ticket-stage[data-phase='cutting'] .ticket-lift-panel {
-    animation-duration: 1ms;
-  }
-
-  .ticket-lift[data-holding='false'] .ticket-lift-panel {
-    transition: none;
-  }
-
   .ticket-tip {
-    animation: none;
     opacity: 0.6;
   }
 
-  .ticket-stage[data-phase='flying'] .ticket-lift-shot {
-    transition-duration: 1ms;
+  .ticket-lift[data-tearable] .ticket-face {
+    transform: none;
+    translate: none;
   }
 }
+
 .media-empty {
   display: grid;
   justify-items: center;

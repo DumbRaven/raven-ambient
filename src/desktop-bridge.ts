@@ -1,11 +1,9 @@
 /**
  * 桌面放映窗与主窗口之间的通道。
  *
- * 为什么要有这么一个文件：桌面窗是**另一个渲染进程**，它拿不到主窗口的 React 状态，
- * 也拿不到主窗口里的 blob: 地址（那个只在创建它的进程里有效）。而页面跑在
- * `sandbox: true` 里没有 ipcRenderer，所以方向只能反过来：两边各自把东西挂到
- * `window` 上，主进程定时搬运。这套做法与 focus-bridge.ts 是同一个形状，
- * 那边搬的是番茄钟读数，这边搬的是「现在该画什么」。
+ * 两个渲染进程通过 preload 和主进程中转快照与动作。桌面窗挂好绘制监听后
+ * 主动索取最新状态，静态图层也能在开窗时画出来。没有 preload 的探针使用
+ * 下面的 window 接口，由主进程定时搬运。
  *
  * 三个命名前缀分工：
  *   __ravenStageSnapshot —— 主窗口写、桌面窗读（要画的内容）
@@ -19,6 +17,9 @@ import type { StoneStyle } from './marble.ts';
 import type { TemplateId } from './templates';
 import type { ToneHint } from './templates';
 import type { StageAmbience, StageDisc, StageFocus, StageNow } from './TemplateStage';
+
+/** 主窗预览和桌面窗共用的空台面。透明版式只画组件，不需要媒体文件。 */
+export const BLANK_ITEM: MediaItem = { id: 'blank', kind: 'image', path: '', name: '', size: 0 };
 
 /**
  * 主窗口交给桌面窗的一整份「放映状态」。
@@ -54,6 +55,10 @@ export type StageSnapshot = {
   canPrev: boolean;
   canNext: boolean;
 };
+
+export function desktopItem(snapshot: Pick<StageSnapshot, 'item' | 'template'>) {
+  return snapshot.item ?? (snapshot.template === 'desktop' ? BLANK_ITEM : null);
+}
 
 /**
  * 桌面窗上发生的动作。
@@ -184,7 +189,12 @@ export function listenStageClosed(onClosed: () => void) {
 /** 主进程把主窗口的快照推过来，桌面窗存下来。 */
 export function installStagePaint(onPaint: (snapshot: StageSnapshot) => void) {
   const ipc = channel();
-  if (ipc) return ipc.on('stage:paint', payload => onPaint(payload as StageSnapshot));
+  if (ipc) {
+    const unsubscribe = ipc.on('stage:paint', payload => onPaint(payload as StageSnapshot));
+    // ready-to-show / did-finish-load 都可能早于这个 React effect。
+    ipc.send('stage:ready', null);
+    return unsubscribe;
+  }
   const host = raven();
   host.__ravenDesktopPaint = onPaint;
   return () => {
@@ -218,6 +228,7 @@ export function sendStageCommand(command: StageCommand) {
  * 这期间正压进来的动作落到新数组里，两边都不丢。
  */
 export function installStageDrain() {
+  if (channel()) return;
   const host = raven();
   host.__ravenDesktopDrain = () => drainCommands(host);
 }

@@ -1,6 +1,8 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { EventEmitter } from 'node:events';
+import { playerVolume } from '../src/system-audio-bridge.ts';
 import assert from 'node:assert/strict';
-import { cablePattern, findCable, isRetriable, LineIn, lineInError, noCableHint, rawAudio, type InputDevice } from '../src/line-in.ts';
+import { cablePattern, findCable, LineIn, lineInError, openCable, type LineState, rawAudio, type InputDevice } from '../src/line-in.ts';
 
 test('三项音频处理必须关掉，否则避让分析会被 AGC 破坏', () => {
   assert.equal(rawAudio.echoCancellation, false);
@@ -21,22 +23,6 @@ test('常见浏览器错误都翻成中文，不会把英文原名甩给用户',
   for (const [name, expected] of cases) {
     assert.equal(lineInError({ name }), expected);
   }
-});
-
-test('没有声卡不是可重试的失败，不占用「再试一次」那个位置', () => {
-  // 判据：设备没装时重试必然再失败，所以它走状态说明（noCableHint）而不是错误块。
-  assert.equal(isRetriable({ name: 'NotFoundError' }), false);
-  assert.equal(isRetriable({ name: 'NotAllowedError' }), true);
-  assert.equal(isRetriable({ name: 'NotReadableError' }), true);
-  assert.equal(isRetriable({ name: 'OverconstrainedError' }), true);
-  assert.equal(isRetriable(null), true);
-  // 不可重试的原因不该再借 lineInError 说成「先装好 VB-Cable 再打开这个开关」——
-  // 开关已经开着了，那句话会让人去做一件已经做完的事。
-  // 这个场景没有「再试一次」按钮，所以文案必须自带重连的出路；也不能指向那个按钮。
-  assert.equal(noCableHint('other'), '没接上虚拟声卡（要装 VB-Cable）。只有歌名，环境音不会自动避让；装好之后关掉再打开这个开关。');
-  // mac 上 VB-Cable 不存在，必须指向 BlackHole，否则用户会去找一个装不了的东西。
-  assert.ok(noCableHint('darwin').includes('BlackHole'), 'mac 上应当引导装 BlackHole');
-  assert.ok(!noCableHint().includes('再试一次'), '这里不该出现「再试一次」——按钮没装在这个场景');
 });
 
 test('不认识的错误回落到原始 message', () => {
@@ -93,15 +79,152 @@ test('设备名里的空格与大小写都不影响匹配', () => {
   assert.equal(cablePattern.test('麦克风阵列'), false);
 });
 
-test('还没接上 native 时收到的重指目标要记下来，等 open() 成功后补上', async () => {
-  // 冷启动实测：now-playing 先到、open() 还在 await，App 的 retarget effect 那会儿
-  // kind 还不是 'native'，直接 return 就把目标丢了 —— 之后 app 字段不再变化，
-  // effect 也不会重跑，界面就一直是「已接上音频来源，等待声音」而电平恒 0。
-  const line = new LineIn();
-  await line.retarget('PotPlayerMini64.exe');
-  assert.equal((line as unknown as { pendingBundle: string }).pendingBundle, 'PotPlayerMini64.exe');
-  // 空目标与无效目标不该占住这个位置；重复同一个目标也不必反复重建。
-  const blank = new LineIn();
-  await blank.retarget('');
-  assert.equal((blank as unknown as { pendingBundle: string }).pendingBundle, '');
+function setup(t: TestContext, platform = 'win32') {
+  const ipc = new EventEmitter();
+  const sent: { channel: string; id: number; app: string; value?: number }[] = [];
+  const states: LineState[] = [];
+  let level = 0;
+  const raven = {
+    platform,
+    send(channel: string, data: { id: number; app: string }) {
+      sent.push({ channel, ...data });
+      return true;
+    },
+    on(channel: string, listener: (payload: unknown) => void) {
+      ipc.on(channel, listener);
+      return () => ipc.off(channel, listener);
+    },
+  };
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { raven, setTimeout, clearTimeout } });
+  const input = new LineIn({
+    attachExternalLevel() {},
+    setExternalLevel(value) { level = value; },
+    detachExternalLevel() { level = 0; },
+    attachLineIn() { assert.fail('正常跟随时不该访问音频流'); },
+    detachLineIn() {},
+  }, state => states.push(state));
+  t.after(() => { input.close(); Reflect.deleteProperty(globalThis, 'window'); });
+  return { input, ipc, sent, states, level: () => level };
+}
+
+for (const [platform, app] of [['win32', 'Spotify.exe'], ['darwin', 'com.spotify.client']]) {
+  test(platform + ' 播放器先开，加载完成后首个采集目标正确，同播放器切歌不重启', async t => {
+    const { input, ipc, sent, states, level } = setup(t, platform);
+    input.retarget(app);
+    input.open('');
+    input.retarget(app);
+    assert.deepEqual(sent.map(message => message.app), [app]);
+    const id = sent[0].id;
+    ipc.emit('line:state', { id, ok: true, reason: 'idle' });
+    await Promise.resolve();
+    ipc.emit('line:state', { id, ok: true, reason: 'live' });
+    await Promise.resolve();
+    ipc.emit('line:level', { id, level: 0.2 });
+    assert.equal(level(), 0.2);
+    assert.equal(states.at(-1)?.app, app);
+    ipc.emit('line:state', { id, ok: true, reason: 'idle', app });
+    await Promise.resolve();
+    assert.equal(states.at(-1)?.app, app, '静音时仍要能操作绑定的音量');
+    assert.equal(level(), 0);
+    input.retarget('');
+    assert.equal(level(), 0);
+    assert.equal(sent.at(-1)?.app, '');
+    ipc.emit('line:level', { id, level: 0.5 });
+    assert.equal(level(), 0);
+  });
+}
+
+test('关闭等待中的订阅后重开，旧结果和旧电平无效，权限拒绝后释放监听器', async t => {
+  const { input, ipc, sent, states, level } = setup(t, 'darwin');
+  input.open();
+  input.close();
+  input.open('com.apple.Music');
+  const previous = sent[0].id;
+  const id = sent.at(-1)!.id;
+  assert.notEqual(id, previous);
+  ipc.emit('line:state', { id: previous, ok: true, reason: 'live' });
+  ipc.emit('line:level', { id: previous, level: 0.8 });
+  await Promise.resolve();
+  assert.equal(states.at(-1)?.kind, 'connecting');
+  assert.equal(level(), 0);
+  ipc.emit('line:state', { id, ok: false, reason: 'denied' });
+  await Promise.resolve();
+  assert.match(states.at(-1)!.error!, /屏幕与系统录音/);
+  assert.equal(ipc.listenerCount('line:state'), 0);
+  assert.equal(ipc.listenerCount('line:level'), 0);
+  assert.equal(sent.filter(msg => msg.channel === 'line:stop').length, 2);
+});
+
+test('连接过程中换目标，接通后报错清零，重新连通后能继续避让', async t => {
+  const { input, ipc, sent, states, level } = setup(t);
+  input.open();
+  input.retarget('Spotify.exe');
+  const id = sent.at(-1)!.id;
+  for (const ok of [true, false, true]) {
+    ipc.emit('line:state', { id, ok, reason: ok ? 'live' : 'error' });
+    await Promise.resolve();
+    ipc.emit('line:level', { id, level: 0.15 });
+    assert.equal(level(), ok ? 0.15 : 0);
+    assert.equal(states.at(-1)?.kind, ok ? 'native' : 'none');
+  }
+});
+
+test('音量读写按请求编号回送，读取不回写，目标切换的失败不冒充 0%', async t => {
+  const { sent, ipc } = setup(t);
+  const get = playerVolume('A');
+  const set = playerVolume('B', 0);
+  assert.equal(sent[0].value, undefined);
+  assert.equal(sent[1].value, 0);
+  ipc.emit('line:volume-result', { id: sent[1].id, value: 0 });
+  ipc.emit('line:volume-result', { id: sent[0].id, value: null });
+  assert.deepEqual(await Promise.all([get, set]), [null, 0]);
+  assert.equal(ipc.listenerCount('line:volume-result'), 0);
+});
+
+test('虚拟输入消失时仅重试明确的设备，返回麦克风音轨时停止并拒绝接入', async t => {
+  let calls = 0, stopped = 0;
+  const mediaDevices = {
+    enumerateDevices: async () => [{ kind: 'audioinput', label: 'CABLE Output', deviceId: 'cable' }],
+    getUserMedia: async (options: MediaStreamConstraints) => {
+      assert.deepEqual((options.audio as MediaTrackConstraints).deviceId, { exact: 'cable' });
+      if (++calls === 1) throw new DOMException('设备刚被拔出', 'NotFoundError');
+      const mic = { label: '内置麦克风', stop: () => stopped++ };
+      return { getTracks: () => [mic], getAudioTracks: () => [mic] };
+    },
+  };
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: mediaDevices });
+  t.after(() => { Reflect.deleteProperty(navigator, 'mediaDevices'); });
+  await assert.rejects(openCable(), { name: 'NotFoundError' });
+  assert.equal(calls, 2);
+  assert.equal(stopped, 1);
+});
+
+test('原生采集确认不可用后再查兼容设备，关闭时释放迟到的流', async t => {
+  const { input, ipc, sent, states } = setup(t);
+  let resolveStream!: (stream: unknown) => void;
+  let enumerations = 0;
+  const stream = new Promise(resolve => { resolveStream = resolve; });
+  const mediaDevices = {
+    enumerateDevices: async () => {
+      enumerations++;
+      return [{ kind: 'audioinput', label: 'CABLE Output', deviceId: 'virtual' }];
+    },
+    getUserMedia: () => stream,
+  };
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: mediaDevices });
+  t.after(() => { Reflect.deleteProperty(navigator, 'mediaDevices'); });
+  input.open('Spotify.exe');
+  assert.equal(enumerations, 0);
+  ipc.emit('line:state', { id: sent[0].id, ok: false, reason: 'unsupported' });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(enumerations, 1);
+  input.close();
+  input.open('cloudmusic.exe');
+  let stopped = 0;
+  const track = { label: 'CABLE Output', stop: () => stopped++ };
+  resolveStream({ getTracks: () => [track], getAudioTracks: () => [track] });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(stopped, 1);
+  assert.equal(states.at(-1)?.kind, 'connecting');
+  assert.equal(sent.at(-1)?.app, 'cloudmusic.exe');
 });

@@ -359,10 +359,18 @@
   prevEl.addEventListener('click', function () { if (!prevEl.disabled) act('prev'); });
   nextEl.addEventListener('click', function () { if (!nextEl.disabled) act('next'); });
   document.getElementById('close').addEventListener('click', function () { act('close'); });
-  // 键盘也能用：小窗被点中时按空格暂停，Esc 收起。
+  // 焦点在按钮时交给它原生的 Space / Enter 激活，避免按切歌键时连带暂停计时。
   document.addEventListener('keydown', function (event) {
-    if (event.key === ' ' || event.code === 'Space') { event.preventDefault(); act('toggle'); }
-    else if (event.key === 'Escape') { act('close'); }
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.repeat && event.key === 'Enter') { event.preventDefault(); return; }
+    if (event.key === 'Escape') {
+      if (!event.repeat) act('close');
+      return;
+    }
+    if (event.key !== ' ' && event.code !== 'Space') return;
+    if (event.target.closest?.('button')) return;
+    event.preventDefault();
+    if (!event.repeat) act('toggle');
   });
 </script>
 </body>

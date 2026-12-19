@@ -41,6 +41,8 @@ const os = require('node:os');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 
+require('./log-pipe.cjs');
+
 const ROOT = path.resolve(__dirname, '..', '..');
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const { STYLE_SNAPSHOT } = require('./style-snapshot.cjs');

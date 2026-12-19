@@ -1,9 +1,7 @@
 /**
- * macOS 上抓系统正在播放的声音。
- *
- * 为什么需要这个文件：外部音乐模式要「响起时压低环境音」，就必须真的拿到
- * 播放器输出的音频流。Windows 上靠 VB-Cable 这类虚拟声卡（用户手动装），
- * macOS 上没有等价的免费方案，我们实测排除了两条更省事的路：
+ * macOS 上兼容旧版的 Core Audio tap。Windows 优先用 WASAPI 进程回环，
+ * macOS 优先用 ScreenCaptureKit。原生模块缺失或不支持、且未找到兼容输入时
+ * 才尝试这里的辅助程序。早期排除过两条浏览器路径：
  *
  *   1. Electron 的 `audio: 'loopback'` —— electron.d.ts 原文写明只支持 Windows。
  *      在 darwin 上给这个值，拿到的是 readyState 立刻为 ended 的死轨。
@@ -147,9 +145,10 @@ class AudioTap {
     // 至于后面有没有声音，是另一件事——由 live / silent 两条状态回答。
     this.report('starting', '');
 
-    // 打包解出来之后可执行位可能丢，每次启动顺手补上。失败不影响流程：
-    // 如果它本来就可执行，chmod 只是白做一次。
-    try { fs.chmodSync(bin, 0o755); } catch { /* 只读挂载之类的情况，交给 spawn 报错 */ }
+    // 发行包在打包时设置了权限。仅源码启动时兼容缺少可执行位的 checkout。
+    if (!__dirname.includes('app.asar')) {
+      try { fs.chmodSync(bin, 0o755); } catch { /* 交给 spawn 报错 */ }
+    }
 
     this.stopping = false;
     const child = spawn(bin, [
@@ -158,7 +157,7 @@ class AudioTap {
       '--chunk-duration', String(CHUNK_MS / 1000),
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
-    child.stdout.on('data', chunk => this.feed(chunk));
+    child.stdout.on('data', chunk => { if (this.child === child) this.feed(chunk); });
 
     // stderr 必须消费掉。audiotee 把日志写在这里（stdout 只放裸 PCM），
     // 不读的话管道写满会把它阻塞住——表现是「抓了几秒就不动了」，很难查。
@@ -168,12 +167,14 @@ class AudioTap {
     });
 
     child.on('error', error => {
+      if (this.child !== child) return;
       this.clearGrace();
       this.child = null;
       this.report('error', error.message);
     });
 
     child.on('exit', (code, signal) => {
+      if (this.child !== child) return;
       this.clearGrace();
       this.child = null;
       // 我们自己停的就不报错。用户关掉开关还看到一句红字是最讨厌的。
@@ -321,7 +322,7 @@ function attachAudioTap({ isMainWindow }) {
     tap.intent += 1;
     const mine = tap.intent;
     void tap.start(event.sender).then(ok => {
-      if (mine !== tap.intent) { tap.stop(); return; }
+      if (mine !== tap.intent) return;
       if (!ok) return; // 起不来说明平台、权限或二进制有问题，状态已经发回去了
       event.sender.once('destroyed', () => { if (tap.target === event.sender) tap.stop(); });
     });
