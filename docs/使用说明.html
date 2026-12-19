@@ -168,9 +168,14 @@
     音乐响起时环境音会自己退后一点，安静下来再慢慢回来。
   </p>
   <p class="lede">
-    收藏和播放都在本机完成，无需注册。打开设置时，Raven 会联网检查更新。
+    Windows 11 与 Apple Silicon Mac。不用登录，不用虚拟声卡，收藏和播放都在本机完成。
+    打开设置时，Raven 会联网检查更新。
   </p>
 </header>
+
+<figure>
+  <img src="images/00-cover-0.5.0.jpg" alt="Raven Ambient 0.5.0">
+</figure>
 
 <h2><span class="num">01</span>开始用</h2>
 
@@ -325,30 +330,30 @@
   </p>
 </div>
 
-<h2><span class="num">04</span>可选：让别的播放器当音乐来源</h2>
+<h2><span class="num">04</span>可选：让别的播放器当音乐来源，不用虚拟声卡</h2>
 
 <p>
   平时用网易云、Spotify 等播放器听歌，也可以让 Raven 在旁边放雨声、风声，跟着音乐自动避让。
+  <strong>不用虚拟声卡，也不用改系统输出。</strong>
 </p>
-
-<div class="card">
-  <p>
-    <strong>从 0.4 升级到 0.5.0？</strong> 如果之前把系统或播放器的输出改成了虚拟声卡，
-    请先改回实际使用的音箱或耳机。
-  </p>
-</div>
 
 <ol class="steps">
   <li>在播放器里照常放歌，在唱片柜选好要叠加的环境音。</li>
   <li>
     打开 Raven 的「设置 → 外部音乐模式」。Windows 11 优先用 WASAPI 进程回环，
-    Apple Silicon Mac 优先用 ScreenCaptureKit。两种方式都无需另装驱动。原生方式不可用时才会尝试已安装的虚拟声卡。
+    Apple Silicon Mac 用 ScreenCaptureKit，直接读取系统音频。两种方式都无需另装驱动，
+    沿用原来的音箱或耳机。
   </li>
   <li>
     <strong>Mac 首次使用</strong>时，去「系统设置 → 隐私与安全性 → 录屏与系统录音」，
     在<strong>「屏幕与系统录音」</strong>一栏打开 Raven Ambient，退出再重开。
   </li>
 </ol>
+
+<p>
+  <strong>从 0.4 升级到 0.5.0？</strong> 如果之前把系统或播放器的输出改成了虚拟声卡，
+  请先改回实际使用的音箱或耳机。原生方式不可用时才会回退到已安装的虚拟声卡。
+</p>
 
 <p>
   这个模式下只能收藏环境音。选中第一张后会开始循环，关闭外部模式后可以继续听原来的音乐队列。
