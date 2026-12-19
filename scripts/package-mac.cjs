@@ -159,13 +159,27 @@ if (process.env.MAC_ZIP === '1') {
   // 保留 Framework 的相对符号链接，压缩失败时旧包仍可使用。
   const temp = zipPath + '.tmp-' + process.pid;
   const extracted = fs.mkdtempSync(path.join(stageRoot, 'verify-mac-'));
+  const share = fs.mkdtempSync(path.join(stageRoot, 'mac-share-'));
+  const shareRoot = path.join(share, 'Raven Ambient');
   try {
-    execFileSync('/usr/bin/ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', app, temp], { stdio: 'inherit' });
+    // 使用说明和配图跟 .app 并排装在顶层，不往 app 包里塞文件——那会破坏 ad-hoc 签名。
+    fs.mkdirSync(shareRoot);
+    execFileSync('/usr/bin/ditto', [app, path.join(shareRoot, 'Raven Ambient.app')], { stdio: 'inherit' });
+    fs.copyFileSync(path.join(root, 'docs', '使用说明.html'), path.join(shareRoot, '使用说明.html'));
+    fs.cpSync(path.join(root, 'docs', 'images'), path.join(shareRoot, 'images'), {
+      recursive: true,
+      filter: source => path.basename(source) !== '06-settings.png',
+    });
+    execFileSync('/usr/bin/ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', shareRoot, temp], { stdio: 'inherit' });
     execFileSync('/usr/bin/ditto', ['-x', '-k', temp, extracted], { stdio: 'inherit' });
-    checkApp(path.join(extracted, 'Raven Ambient.app'));
+    const extractedRoot = path.join(extracted, 'Raven Ambient');
+    checkApp(path.join(extractedRoot, 'Raven Ambient.app'));
+    fs.accessSync(path.join(extractedRoot, '使用说明.html'));
+    fs.accessSync(path.join(extractedRoot, 'images', '00-cover-0.5.0.jpg'));
     fs.renameSync(temp, zipPath);
   } finally {
     fs.rmSync(extracted, { recursive: true, force: true });
+    fs.rmSync(share, { recursive: true, force: true });
     fs.rmSync(temp, { force: true });
   }
   console.log('已生成', zipPath);
